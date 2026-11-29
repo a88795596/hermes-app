@@ -61,28 +61,45 @@ test("左右操作宽度变化时标题保持页面居中，长标题单行且�
   assert.equal(flatten(label.props.style).textAlign, "center");
 });
 
-test("会话状态独占标题下方整行，较宽的两侧操作只挤占标题行", () => {
+test("会话标题或档案别名与状态紧邻，两侧操作不等宽时整组仍居中", () => {
+  const alias = { type: "ProfileTitle", props: { children: "研究助手" } };
   const subtitle = { type: "ConversationStatus", props: {} };
   const leading = { type: "Control", props: { name: "返回" } };
   const trailing = { type: "Control", props: { name: "模型设置" } };
-  const render = mountHeader({ title: "研究会话", subtitle, leading, trailing });
-  const side = (node, child) => find(node, (item) => item.props.children === child && item.props.onLayout);
-  side(render(), trailing).props.onLayout({ nativeEvent: { layout: { width: 112 } } });
-
-  const header = render();
-  const [titleRow, statusRow] = header.props.children;
-  const style = flatten(header.props.style);
-  assert.equal(style.width, "100%");
-  assert.notEqual(style.flexDirection, "row");
-  assert.equal(style.paddingHorizontal ?? 0, 0);
-  assert.equal(statusRow, subtitle);
-  assert.equal(flatten(titleRow.props.style).flexDirection, "row");
-  for (const control of [leading, trailing]) {
-    assert.ok(side(titleRow, control), "两侧操作仍在标题行");
+  for (const title of [alias, "研究会话"]) {
+    const props = { title, subtitle, leading, trailing };
+    const render = mountHeader(props);
+    const side = (control) => find(render(), (node) => node.props.children === control && node.props.onLayout);
+    for (const [left, right] of [[48, 112], [96, 48]]) {
+      for (const [control, width] of [[leading, left], [trailing, right]]) {
+        const container = side(control);
+        const style = flatten(container.props.style);
+        assert.ok(style.minWidth >= 44 && style.minHeight >= 44, "两侧操作保留触摸区域");
+        container.props.onLayout({ nativeEvent: { layout: { width } } });
+      }
+      const header = render();
+      const group = find(header, (node) => Array.isArray(node.props.children) && node.props.children.includes(subtitle));
+      const [heading, status] = group.props.children;
+      if (title === alias) assert.equal(heading, alias);
+      else assert.equal(heading.props.accessibilityLabel, title);
+      assert.equal(status, subtitle);
+      const style = flatten(group.props.style);
+      assert.equal(style.flexDirection ?? "column", "column");
+      assert.equal(style.gap, 4);
+      assert.equal(style.flex, 1);
+      assert.equal(header.props.children[1], group, "居中组位于两个操作之间");
+      assert.equal(left + style.marginStart, Math.max(left, right));
+      assert.equal(right + style.marginEnd, left + style.marginStart);
+    }
+    props.subtitle = false;
+    const hidden = render();
+    assert.equal(find(hidden, (node) => node === subtitle), undefined);
+    assert.equal(flatten(hidden.props.style).minHeight, 56);
+    const titleArea = hidden.props.children[1];
+    const hiddenStyle = flatten(titleArea.props.style);
+    assert.equal(hiddenStyle.position, "absolute");
+    assert.equal(hiddenStyle.left, hiddenStyle.right);
+    assert.ok(find(titleArea, (node) => node === alias || node.props.accessibilityLabel === title));
+    assert.ok(side(leading) && side(trailing));
   }
-  const titleArea = find(titleRow, (item) => item.props.children?.props?.accessibilityLabel === "研究会话");
-  const { left, right } = flatten(titleArea.props.style);
-  assert.equal(left, 112 + 32);
-  assert.equal(right, left);
-  assert.equal(titleArea.props.pointerEvents, "box-none", "标题容器允许触摸透传");
 });

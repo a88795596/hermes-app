@@ -161,12 +161,16 @@ test("普通会话标题和无限会话的档案别名下方都显示当前会�
   for (const enabled of [false, true]) {
     const app = mount({ enabled, params: enabled ? {} : { page: "conversation", topicId: "stream" } });
     app.context.workspace.profiles[0].alias = "我的助手";
-    app.context.workspace.detail = { topic: { topic_id: "stream", title: "会话标题", profile_id: "daily" }, messages: [] };
+    const profileId = enabled ? "daily" : "research";
+    app.context.workspace.detail = { topic: { topic_id: "stream", title: "会话标题", profile_id: profileId }, messages: [] };
     const chat = find(app.render(), (node) => node.type === "Conversation");
     const status = { type: "Status", props: {} };
-    const header = chat.props.renderHeader(status);
+    const header = chat.props.renderHeader(status, 79.9);
     assert.equal(header.type, "PageHeader");
     assert.equal(header.props.subtitle, status);
+    const avatar = find(header.props.leading, (node) => node.type === "ProfileAvatar");
+    assert.equal(avatar.props.profile.profile_id, profileId);
+    assert.equal(avatar.props.contextPercent, 79.9);
     if (enabled) assert.ok(find(header.props.title, (node) => node.props.children === "我的助手"));
     else assert.equal(header.props.title, "会话标题");
   }

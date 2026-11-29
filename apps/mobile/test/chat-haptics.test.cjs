@@ -8,7 +8,7 @@ function mount(file, name, props, speech, reduceMotion = true, platform = "ios")
   const dimensions = { width: 390, height: 844 };
   let cursor = 0;
   let requestSequence = 0;
-  const jsx = (type, props, key) => ["ConversationTranscript", "ConversationStatus"].includes(type?.name) ? type(props) : ({ type, props, key });
+  const jsx = (type, props, key) => ["ConversationTranscript", "ConversationStatus"].includes(type?.name) ? { ...type(props), key } : ({ type, props, key });
   const exported = {};
   const source = ts.transpileModule(readFileSync(require.resolve(`../src/chat/${file}.tsx`), "utf8"), {
     compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS },
@@ -141,7 +141,7 @@ function conversation(enqueue, draft = "测试消息", { messages = [], workspac
     workspace: { ready: true, network: "online", connector_online: true, reasoning_supported: true, profiles: [], pending: [],
       detail: { messages }, enqueue, ...workspace },
     onDraftChange() {}, onAttachmentsChange() {},
-    renderHeader: (subtitle) => ({ type: "PageHeader", props: { subtitle } }),
+    renderHeader: (subtitle, contextPercent) => ({ type: "PageHeader", props: { subtitle, contextPercent } }),
     ...props,
   }, speech, reduceMotion, platform);
 }
@@ -169,37 +169,67 @@ test("模型设置绑定当前会话的档案，两个选择器返回后仍在�
 const headerStatus = (tree) => find(tree, (node) => node.type === "PageHeader").props.subtitle;
 const spokenStatus = (status) => find(status, (node) => node.props.accessibilityLabel?.startsWith("模型 ")).props.accessibilityLabel;
 
-test("会话顶栏用百分比圆环展示已知容量，保留估算标记和读屏用量", () => {
+const contextButton = (status) => find(status, (node) => node.props.accessibilityRole === "button"
+  && node.props.accessibilityLabel?.startsWith("上下文"));
+const statusText = (status, value) => find(status, (node) => node.type === "Text" && node.props.children === value);
+
+test("会话顶栏默认只显示上下文比例，点按可查看精确用量并再次收起", () => {
   const model = "provider/very-long-model-name";
   for (const [usage, percent, display, counts] of [
-    [{ used: 32_000, max: 128_000 }, 25, "25%", "32K/128K"],
-    [{ used: 0, max: 128_000 }, 0, "0%", "0/128K"],
-    [{ used: 100, max: 128_000 }, 0.078125, "<1%", "100/128K"],
-    [{ used: 128_000, max: 128_000 }, 100, "100%", "128K/128K"],
-    [{ used: 32_000, max: 128_000, estimated: true }, 25, "约25%", "32K/128K"],
-    [{ used: 9250, estimated: true }, undefined, "约9.3K tokens"],
+    [{ used: 32_000, max: 128_000 }, 25, "25%", "32,000/128,000 tokens"],
+    [{ used: 0, max: 128_000 }, 0, "0%", "0/128,000 tokens"],
+    [{ used: 100, max: 128_000 }, 0.078125, "<1%", "100/128,000 tokens"],
+    [{ used: 799, max: 1000 }, 79.9, "79%", "799/1,000 tokens"],
+    [{ used: 128_000, max: 128_000 }, 100, "100%", "128,000/128,000 tokens"],
+    [{ used: 32_000, max: 128_000, estimated: true }, 25, "约25%", "约32,000/128,000 tokens"],
+    [{ used: 9250, estimated: true }, undefined, "上下文", "约9,250 tokens"],
     [undefined, undefined, "—"],
   ]) {
-    const tree = conversation(async () => {}, "", {
+    const app = conversation(async () => {}, "", {
       workspace: { sessionStatus: { topicId: "topic", status: { activity: "idle", model, context_usage: usage } } },
-    }).render();
-    const status = headerStatus(tree);
-    const ring = find(status, (node) => node.type?.name === "ContextRing");
-    assert.equal(ring?.props.percent, percent, display);
-    for (const value of counts ? [display, counts] : [display]) {
-      const label = find(status, (node) => node.type === "Text" && node.props.children === value);
-      assert.equal(label?.props.numberOfLines, 1, value);
+    });
+    const header = find(app.render(), (node) => node.type === "PageHeader");
+    assert.equal(header.props.contextPercent, percent);
+    const initial = header.props.subtitle;
+    assert.equal(statusText(initial, display)?.props.numberOfLines, 1);
+    assert.ok(spokenStatus(initial).includes(model));
+    assert.ok(spokenStatus(initial).includes("思考 跟随配置档案"));
+    const toggle = contextButton(initial);
+    if (!usage) {
+      assert.equal(toggle, undefined);
+      assert.equal(statusText(initial, display).props.accessibilityLabel, "上下文用量未知");
+      continue;
     }
-    const spoken = spokenStatus(status);
-    assert.ok(spoken.includes(model));
-    assert.ok(spoken.includes("思考 跟随配置档案"));
-    assert.ok(spoken.includes("上下文 " + display), display);
-    if (usage) assert.ok(spoken.includes(String(usage.used)));
-    if (usage?.max) assert.ok(spoken.includes(String(usage.max)));
+    assert.equal(toggle.props.accessibilityState.expanded, false);
+    assert.equal(statusText(initial, counts), undefined);
+    assert.ok(!toggle.props.accessibilityLabel.includes("tokens"));
+    toggle.props.onPress();
+    const expanded = headerStatus(app.render());
+    assert.equal(contextButton(expanded).props.accessibilityState.expanded, true);
+    assert.ok(contextButton(expanded).props.accessibilityLabel.includes(counts));
+    assert.equal(statusText(expanded, counts)?.props.numberOfLines, 1);
+    contextButton(expanded).props.onPress();
+    const collapsed = headerStatus(app.render());
+    assert.equal(contextButton(collapsed).props.accessibilityState.expanded, false);
+    assert.equal(statusText(collapsed, counts), undefined);
   }
-  const previousScreen = conversation(async () => {}, "", { id: "previous",
-    workspace: { sessionStatus: { topicId: "topic", status: { activity: "idle", model } } } }).render();
-  assert.ok(find(headerStatus(previousScreen), (node) => node.props.children === "模型 —"), "返回手势露出的旧页面不能显示新会话的模型");
+});
+
+test("顶栏上下文按话题重新挂载，隐藏顶栏或查看其他话题时不沿用当前用量", () => {
+  const sessionStatus = { topicId: "topic", status: { activity: "idle", model: "model", context_usage: { used: 1, max: 2 } } };
+  const app = conversation(async () => {}, "", { workspace: { sessionStatus } });
+  const current = headerStatus(app.render());
+  contextButton(current).props.onPress();
+  assert.ok(contextButton(headerStatus(app.render())).props.accessibilityState.expanded);
+  const previous = find(app.render({ id: "previous" }), (node) => node.type === "PageHeader");
+  assert.notEqual(previous.props.subtitle.key, current.key);
+  assert.equal(previous.props.contextPercent, undefined);
+  assert.equal(contextButton(previous.props.subtitle), undefined);
+  assert.ok(statusText(previous.props.subtitle, "模型 —"));
+  const hidden = find(app.render({ id: "topic", workspace: { sessionStatus, displaySettings: { statusbar: false },
+    detail: { messages: [] }, pending: [], profiles: [] } }), (node) => node.type === "PageHeader");
+  assert.equal(hidden.props.contextPercent, undefined);
+  assert.equal(hidden.props.subtitle, false);
   // 隐去顶栏，检查剩余会话区域里没有重复状态行。
   const body = conversation(async () => {}, "草稿", { renderHeader: () => null }).render();
   assert.ok(find(body, (node) => node.props.accessibilityLabel === "消息"));
@@ -221,7 +251,7 @@ test("窄屏顶栏可在同一行读完长模型名、思考、用量和设备�
   const scroll = find(status, (node) => node.type === "ScrollView" && node.props.horizontal);
   assert.ok(scroll, "窄屏下可以横向读完所有信息");
   assert.notEqual(status.props.pointerEvents, "none", "横向滚动需要接收触摸");
-  for (const value of [model, "思考 默认", "10%", "10/100", "⏳"]) {
+  for (const value of [model, "思考 默认", "10%", "⏳"]) {
     const label = find(scroll, (node) => node.type === "Text" && node.props.children === value);
     assert.equal(label?.props.numberOfLines, 1, value);
     const style = Object.assign({}, ...[label.props.style].flat());
@@ -232,6 +262,13 @@ test("窄屏顶栏可在同一行读完长模型名、思考、用量和设备�
   const wraps = (styles) => [styles].flat().some((style) => style?.flexWrap === "wrap");
   assert.equal(wraps(scroll.props.contentContainerStyle), false);
   assert.equal(find(scroll, (node) => wraps(node.props.style)), undefined);
+  const reveals = [];
+  scroll.props.ref.current = { scrollToEnd: (options) => reveals.push(options) };
+  contextButton(status).props.onPress();
+  const details = statusText(headerStatus(app.render()), "10/100 tokens");
+  details.props.onLayout();
+  details.props.onLayout();
+  assert.deepEqual(reveals, [{ animated: false }], "展开时滚入视野，重新布局时保留用户滚动位置");
 });
 
 test("会话顶栏显示本会话实际思考强度，兼容旧服务和未确认的切换", () => {

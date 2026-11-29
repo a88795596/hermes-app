@@ -1,6 +1,6 @@
 import { randomUUID } from "expo-crypto";
 import { useFocusEffect, useLocalSearchParams, useNavigation, useRouter } from "expo-router";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, BackHandler, Keyboard, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import Animated, { FadeIn, FadeOut } from "react-native-reanimated";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -42,12 +42,13 @@ type WorkspaceParams = {
 };
 const tabs = Object.keys(sections) as Section[];
 
-function BackLink({ title, onPress }: { title: string; onPress: () => void }) {
+function BackLink({ title, onPress, children }: { title: string; onPress: () => void; children?: ReactNode }) {
   const { colors, styles } = useTheme();
   return (
     <Pressable accessibilityRole="button" accessibilityLabel={`返回${title}`} onPress={() => { haptic("light"); onPress(); }}
-      style={({ pressed }) => [layout.backLink, pressed && styles.faded]}>
+      style={({ pressed }) => [layout.backLink, children ? layout.avatarBackLink : undefined, pressed && styles.faded]}>
       <Icon name="back" size={18} color={colors.accent} />
+      {children}
     </Pressable>
   );
 }
@@ -335,14 +336,14 @@ function Workspace({ params }: { params: WorkspaceParams }) {
   </ComposerSheet>;
   const profilePosition = infiniteHome && profile && workspace.profiles.length > 1
     ? `${workspace.profiles.findIndex((item) => item.profile_id === profile.profile_id) + 1} / ${workspace.profiles.length}` : undefined;
-  const profileAvatar = <Pressable accessibilityRole="button" accessibilityLabel={`选择配置档案${profile ? `，${profileLabel(profile)}` : ""}`}
+  const renderProfileAvatar = (contextPercent?: number) => <Pressable accessibilityRole="button" accessibilityLabel={`选择配置档案${profile ? `，${profileLabel(profile)}` : ""}`}
     accessibilityState={{ expanded: profilesExpanded, disabled: profileSwitchBlocked || paging }} disabled={profileSwitchBlocked || paging}
     onPress={() => { if (!profileSwitchBlocked && !paging) { haptic("light"); Keyboard.dismiss(); setProfilesExpanded(true); } }}
     style={({ pressed }) => [layout.avatarButton, pressed && styles.faded]}>
     <Animated.View key={profile?.profile_id} style={[layout.avatar, { backgroundColor: colors.tint }]}
       entering={infiniteHome && !reduced ? FadeIn.duration(180) : undefined}
       exiting={infiniteHome && !reduced ? FadeOut.duration(140) : undefined}>
-      <ProfileAvatar profile={profile} session={session} size={48} />
+      <ProfileAvatar profile={profile} session={session} size={48} contextPercent={contextPercent} />
     </Animated.View>
     {profilePosition && <View aria-hidden style={layout.profileDots}>
       {workspace.profiles.length <= 7 ? workspace.profiles.map((item) => <View key={item.profile_id} style={[layout.profileDot,
@@ -388,6 +389,7 @@ function Workspace({ params }: { params: WorkspaceParams }) {
 
   if (chat) {
     const { id, newProfileId } = chat;
+    const topicProfileId = topic?.profile_id ?? newProfileId ?? pendingFirst?.profile_id;
     const headerTitle = infiniteHome ? <Animated.View key={profile?.profile_id}
       entering={reduced ? undefined : FadeIn.duration(180)} exiting={reduced ? undefined : FadeOut.duration(140)}
       accessible accessibilityRole="adjustable"
@@ -402,8 +404,11 @@ function Workspace({ params }: { params: WorkspaceParams }) {
         <Conversation
           key={infiniteHome ? "infinite" : id}
           id={id}
-          renderHeader={(status) => <PageHeader title={headerTitle} subtitle={status}
-            leading={infiniteHome ? profileAvatar : <BackLink title={archived ? "已归档会话" : "话题列表"} onPress={goBack} />}
+          renderHeader={(status, percent) => <PageHeader title={headerTitle} subtitle={status}
+            leading={infiniteHome ? renderProfileAvatar(percent) : <BackLink title={archived ? "已归档会话" : "话题列表"} onPress={goBack}>
+              {status && <ProfileAvatar profile={workspace.profiles.find((item) => item.profile_id === topicProfileId)}
+                session={session} size={30} contextPercent={percent} />}
+            </BackLink>}
             trailing={<Pressable accessibilityRole="button" accessibilityLabel="设置中心" accessibilityState={{ expanded: chatSettingsOpen, disabled: profileSwitchBlocked || paging }}
               disabled={profileSwitchBlocked || paging}
               onPress={() => { haptic("light"); Keyboard.dismiss(); setChatSettingsPage("center"); }}
@@ -478,7 +483,7 @@ function Workspace({ params }: { params: WorkspaceParams }) {
     <>
       {page === "topics" ? (
         <PageHeader
-          leading={profileAvatar}
+          leading={renderProfileAvatar()}
           title={<Pressable accessibilityRole="button" accessibilityLabel={connection + "。打开连接设置"}
             onPress={() => { haptic("light"); showPage("connection"); }}
             style={({ pressed }) => [layout.connectionSummary, pressed && styles.faded]}>
@@ -645,6 +650,7 @@ const layout = StyleSheet.create({
   grow: { flex: 1, minWidth: 0 },
   compose: { width: 48, height: 48, borderRadius: 12, alignItems: "center", justifyContent: "center" },
   avatarButton: { alignItems: "center", gap: 2.5 },
+  avatarBackLink: { flexDirection: "row", gap: 2, width: 50 },
   avatar: { width: 48, height: 48, borderRadius: 24, alignItems: "center", justifyContent: "center" },
   connectionSummary: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, minHeight: 48, maxWidth: "100%" },
   dot: { width: 8, height: 8, borderRadius: 4 },

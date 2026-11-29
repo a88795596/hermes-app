@@ -51,54 +51,46 @@ const transcriptTopPadding = 8;
 const messageGroupSpacing = 8;
 const sentBubbleTopGap = transcriptTopPadding + messageGroupSpacing;
 const touchSize = Platform.OS === "android" ? 48 : 44;
-const compactTokens = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+const tokenCount = new Intl.NumberFormat("en-US");
 const profileReasoningLabel = "跟随配置档案";
 
-function ContextRing({ percent }: { percent?: number }) {
-  const { colors } = useTheme();
-  // The fixed half masks the rotating fill up to 50%, then keeps the right half filled.
-  const pastHalf = percent !== undefined && percent > 50;
-  return <View style={[chat.ring, { backgroundColor: colors.edge }]}>
-    {percent !== undefined && <>
-      <View style={[StyleSheet.absoluteFill, { transform: [{ rotate: `${percent * 3.6}deg` }] }]}>
-        <View style={[chat.ringHalf, { left: 0, backgroundColor: colors.accent }]} />
-      </View>
-      <View style={[chat.ringHalf, pastHalf
-        ? { right: 0, backgroundColor: colors.accent }
-        : { left: 0, backgroundColor: colors.edge }]} />
-    </>}
-    <View style={[chat.ringCenter, { backgroundColor: colors.background }]} />
-  </View>;
-}
-
-function ConversationStatus({ status, reasoningLabel, battery, busyMark }: {
-  status?: SessionStatus; reasoningLabel: string; battery?: boolean; busyMark?: string;
+function ConversationStatus({ status, contextPercent, reasoningLabel, battery, busyMark }: {
+  status?: SessionStatus; contextPercent?: number; reasoningLabel: string; battery?: boolean; busyMark?: string;
 }) {
   const { colors } = useTheme();
   const { width } = useWindowDimensions();
+  const [expanded, setExpanded] = useState(false);
+  const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
+  const revealCounts = useRef(false);
   const visibleReasoning = width < 360 && reasoningLabel === profileReasoningLabel ? "默认" : reasoningLabel;
   const usage = status?.context_usage;
   const estimate = usage?.estimated ? "约" : "";
-  const percent = usage?.max ? usage.used / usage.max * 100 : undefined;
-  const percentLabel = percent === undefined ? undefined : percent > 0 && percent < 1 ? "<1%" : `${Math.round(percent)}%`;
-  const context = usage ? `${estimate}${percentLabel ?? compactTokens.format(usage.used) + " tokens"}` : "—";
-  const counts = usage && `${usage.used}${usage.max ? " / " + usage.max : ""} tokens`;
+  const percentage = contextPercent === undefined ? undefined
+    : estimate + (contextPercent > 0 && contextPercent < 1 ? "<1%" : `${Math.floor(contextPercent)}%`);
+  const context = percentage ? `上下文 ${percentage}` : "上下文用量";
+  const counts = usage && expanded
+    ? `${estimate}${tokenCount.format(usage.used)}${usage.max ? "/" + tokenCount.format(usage.max) : ""} tokens`
+    : undefined;
   const labelStyle = [chat.statusText, { color: colors.muted }];
   return (
-    <ScrollView horizontal showsHorizontalScrollIndicator={false} bounces={false}
+    <ScrollView ref={scroll} horizontal showsHorizontalScrollIndicator={false} bounces={false} keyboardShouldPersistTaps="handled"
       style={chat.statusScroll} contentContainerStyle={chat.headerStatus}>
-      <View accessible accessibilityLabel={`模型 ${status?.model ?? "未知"}，思考 ${reasoningLabel}，上下文 ${context}${counts ? "，" + counts : ""}`}
-        style={chat.statusItems}>
+      <View accessible accessibilityLabel={`模型 ${status?.model ?? "未知"}，思考 ${reasoningLabel}`} style={chat.statusItems}>
         <Text numberOfLines={1} style={labelStyle}>{status?.model ?? "模型 —"}</Text>
         <Text numberOfLines={1} style={labelStyle}>{`思考 ${visibleReasoning}`}</Text>
-        <View style={chat.contextUsage}>
-          <ContextRing percent={percent} />
-          <Text numberOfLines={1} style={labelStyle}>{context}</Text>
-          {usage?.max !== undefined && <Text numberOfLines={1} style={labelStyle}>
-            {`${compactTokens.format(usage.used)}/${compactTokens.format(usage.max)}`}
-          </Text>}
-        </View>
       </View>
+      {usage ? <Pressable accessibilityRole="button" accessibilityState={{ expanded }}
+        accessibilityLabel={counts ? `${context}，${counts}` : context}
+        accessibilityHint={expanded ? "收起详细用量" : "展开详细用量"}
+        onPress={() => { revealCounts.current = !expanded; setExpanded(!expanded); }} hitSlop={4} style={chat.contextUsage}>
+        <Text numberOfLines={1} style={[chat.statusText, { color: colors.accent }]}>{percentage ?? "上下文"}</Text>
+        {counts && <Text numberOfLines={1} style={labelStyle} onLayout={() => {
+          if (revealCounts.current) {
+            revealCounts.current = false;
+            scroll.current?.scrollToEnd({ animated: false });
+          }
+        }}>{counts}</Text>}
+      </Pressable> : <Text accessibilityLabel="上下文用量未知" numberOfLines={1} style={labelStyle}>—</Text>}
       {busyMark && <Text accessibilityLabel="正在处理" numberOfLines={1} style={labelStyle}>{busyMark}</Text>}
       {Platform.OS === "web" && battery && <BatteryLabel style={chat.statusText} />}
     </ScrollView>
@@ -679,7 +671,7 @@ export function Conversation({
   onCloseSettings: () => void;
   settingsNavigation?: React.ReactNode;
   applicationSettings?: React.ReactNode;
-  renderHeader?: (status: ReactNode) => ReactNode;
+  renderHeader?: (status: ReactNode, contextPercent?: number) => ReactNode;
   renderTranscript?: (props: TranscriptProps) => ReactNode;
   paging?: boolean;
   onSwitchBlockedChange?: (blocked: boolean) => void;
@@ -767,6 +759,9 @@ export function Conversation({
     : reasoningStatus === "pending" ? "切换中" : reasoningStatus === "unknown" ? "待确认"
     : reasoning !== null ? reasoningLabels[reasoning] : topic || newProfileId ? profileReasoningLabel : "—";
   const sessionStatus = workspace.sessionStatus?.topicId === id ? workspace.sessionStatus.status : undefined;
+  const showStatus = workspace.displaySettings?.statusbar !== false;
+  const usage = sessionStatus?.context_usage;
+  const contextPercent = showStatus && usage?.max ? usage.used * 100 / usage.max : undefined;
   const reportedEffort = !reasoningBlocked && !reasoningStatus ? sessionStatus?.reasoning_effort : undefined;
   const currentProfile = workspace.profiles.find((item) => item.profile_id === (topic?.profile_id ?? newProfileId));
   const switchBlocked = speech.busy || picking || sending || recovering || openingSkills || !!nativeCommand
@@ -1057,10 +1052,10 @@ export function Conversation({
   return (
     <KeyboardAvoidingView style={styles.frame} behavior={Platform.OS === "web" ? undefined : "padding"}
       keyboardVerticalOffset={safeAreaTop}>
-      {renderHeader?.(workspace.displaySettings?.statusbar !== false && <ConversationStatus status={sessionStatus}
+      {renderHeader?.(showStatus && <ConversationStatus key={id} status={sessionStatus} contextPercent={contextPercent}
         reasoningLabel={reportedEffort ? reasoningLabels[reportedEffort] : reasoningLabel}
         battery={workspace.displaySettings?.battery} busyMark={running && workspace.displaySettings?.indicator
-          ? ({ ascii: "[...]", emoji: "⏳", kaomoji: "(・ω・)", unicode: "◌" })[workspace.displaySettings.indicator] : undefined} />)}
+          ? ({ ascii: "[...]", emoji: "⏳", kaomoji: "(・ω・)", unicode: "◌" })[workspace.displaySettings.indicator] : undefined} />, contextPercent)}
       {menu === "attachments" ? (
         <AttachmentMenu busy={picking} onClose={() => setMenu(undefined)} onPick={(kind) => void addAttachments(kind)} />
       ) : menu && menu !== "reasoning" && (
@@ -1285,9 +1280,6 @@ const chat = StyleSheet.create({
   statusItems: { flexDirection: "row", alignItems: "center", gap: 6 },
   contextUsage: { flexDirection: "row", alignItems: "center", gap: 3 },
   statusText: { fontSize: 10, lineHeight: 13, includeFontPadding: false, fontVariant: ["tabular-nums"] },
-  ring: { width: 12, height: 12, borderRadius: 6, overflow: "hidden", alignItems: "center", justifyContent: "center" },
-  ringHalf: { position: "absolute", top: 0, bottom: 0, width: "50%" },
-  ringCenter: { width: 8, height: 8, borderRadius: 4 },
   speechButton: { flexShrink: 0, marginBottom: 4, overflow: "hidden" },
   composerRow: {
     flex: 1,

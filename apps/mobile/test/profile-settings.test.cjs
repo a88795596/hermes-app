@@ -158,6 +158,30 @@ test("头像同时使用内存和磁盘缓存，版本地址变化后读取新�
   assert.notEqual(updated.props.recyclingKey, first.props.recyclingKey);
 });
 
+test("头像圆周按实际用量填充，并在 50% 和 80% 切换圆环与外阴影的颜色", () => {
+  const { ProfileAvatar } = load("avatar.tsx", {
+    "react/jsx-runtime": { jsx, jsxs: jsx }, "expo-image": { Image: "Image" },
+    "react": { useMemo: (make) => make(), useState: () => [undefined, () => {}] },
+    "react-native": { Text: "Text", View: "View", StyleSheet: { absoluteFill: {} } },
+    "../ui/text": {}, "../ui/theme": { useTheme: () => ({ colors: { edge: "#ddd" } }) },
+  });
+  const style = (node) => Object.assign({}, ...[node.props.style].flat());
+  const plain = ProfileAvatar({ session: {}, size: 48 });
+  assert.equal(style(plain).width, 48);
+  assert.equal(style(plain).boxShadow, undefined);
+  for (const [percent, color] of [[0, "#83C79A"], [49.9, "#83C79A"], [50, "#E9C96E"],
+    [79.9, "#E9C96E"], [80, "#E05A53"], [100, "#E05A53"]]) {
+    const avatar = ProfileAvatar({ session: {}, size: 48, contextPercent: percent });
+    const ring = avatar.type(avatar.props);
+    assert.equal(style(ring).width, 48);
+    assert.ok(style(ring).boxShadow.includes(color));
+    const fill = nodes(ring).find((node) => style(node).transform);
+    assert.equal(style(fill).transform[0].rotate, `${percent * 3.6}deg`);
+    assert.equal(style(fill.props.children).backgroundColor, color);
+    assert.equal(byType(ring, "Text").props.children, "H");
+  }
+});
+
 test("头像选择校验实际大小和格式并清理临时文件", async () => {
   let assets;
   let deleted = 0;
