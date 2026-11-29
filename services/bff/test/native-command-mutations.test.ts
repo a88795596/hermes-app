@@ -15,7 +15,7 @@ import { openStore } from "../src/store.js";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 
-test("PostgreSQL 并发发送与重置由事务锁排序，不留下旧绑定待发命令", { skip: !databaseUrl, timeout: 10_000 }, async () => {
+test("PostgreSQL 并发重置、发送与命令续发保持绑定和幂等", { skip: !databaseUrl, timeout: 10_000 }, async () => {
   const schema = `native_race_${randomUUID().replaceAll("-", "")}`;
   const database = new pg.Pool({ connectionString: databaseUrl });
   await database.query(`CREATE SCHEMA ${schema}`);
@@ -47,8 +47,10 @@ test("PostgreSQL 并发发送与重置由事务锁排序，不留下旧绑定待
         await store.transaction((db) => requestNativeCommand(db, refs, topicId, resetId, "/new", "ready"));
       }
       const nextId = randomUUID();
+      const nextSession = index < 2 ? oldSession : `new-${index}`;
+      await store.query("UPDATE topics SET reasoning_effort = 'high' WHERE id = $1", [topicId]);
       const final: CommandResult = { type: "command_result", command_id: resetId, status: "ok",
-        native_result: { output: "已重置", reset: true, session_id: `new-${index}` } };
+        native_result: { output: "已重置", reset: true, session_id: nextSession } };
       const racing = await Promise.allSettled([
         store.transaction((db) => applyResult(db, final, refs)),
         store.transaction((db) => submit(db, refs, topicId, nextId, "重置后继续", [], false)),
@@ -60,7 +62,94 @@ test("PostgreSQL 并发发送与重置由事务锁排序，不留下旧绑定待
       }
       const queued = (await store.query<{ payload: Command }>("SELECT payload FROM commands WHERE topic_id = $1 AND result IS NULL", [topicId])).rows;
       assert.equal(queued.length, 1);
-      assert.equal(queued[0].payload.session_id, `new-${index}`);
+      assert.equal(queued[0].payload.session_id, nextSession);
+      const topic = (await store.query("SELECT reasoning_effort FROM topics WHERE id = $1", [topicId])).rows[0];
+      assert.equal(topic.reasoning_effort, nextSession === oldSession ? "high" : null);
+    }
+
+    for (const command of ["/plan 新功能", "/retry", "/rewind #123 　编辑内容", "/q add 　clear"]) {
+      const topicId = randomUUID(), commandId = randomUUID(), sessionId = randomUUID();
+      await store.query("INSERT INTO topics (id, profile_ref, title, status, session_id) VALUES ($1, 'work', '计划', 'ready', $2)", [topicId, sessionId]);
+      await store.transaction((db) => requestNativeCommand(db, refs, topicId, commandId, command, "ready"));
+      if (command === "/retry" || command.startsWith("/rewind")) {
+        await store.transaction((db) => applyResult(db, { type: "command_result", command_id: commandId, status: "unknown" }, refs));
+        await assert.rejects(store.transaction((db) => submit(db, refs, topicId, randomUUID(), "继续", [], false)), { code: "NATIVE_COMMAND_PENDING" });
+      }
+      const expected = command.startsWith("/rewind") ? "编辑内容" : command.startsWith("/q ") ? "clear" : undefined;
+      const prompt = { text: expected ?? "执行消息的完整正文", display: expected ?? "聊天中显示的文字" };
+      const frame: CommandResult = { type: "command_result", command_id: commandId, status: "ok",
+        native_result: { output: "已提交" }, native_prompt: prompt };
+      await Promise.all([0, 1].map(() => store.transaction((db) => applyResult(db, frame, refs))));
+      const submissions = await store.query(`SELECT c.payload, m.data FROM submissions s JOIN commands c ON c.id = s.id
+        JOIN messages m ON m.id = s.message_id WHERE s.topic_id = $1`, [topicId]);
+      assert.equal(submissions.rowCount, 1);
+      const { payload, data } = submissions.rows[0];
+      assert.equal(payload.session_id, sessionId);
+      assert.deepEqual(payload.body, { submission_id: data.submission_id, text: prompt.text, display: prompt.display });
+      assert.equal(data.text, prompt.display);
+      assert.deepEqual(await nativeCommandRequest(store, refs, topicId, commandId), { status: "ok", native_result: frame.native_result });
+    }
+    {
+      const topicId = randomUUID(), branchId = randomUUID(), editId = randomUUID(), original = randomUUID();
+      await store.query("INSERT INTO topics (id, profile_ref, title, status, session_id) VALUES ($1, 'work', '原话题', 'ready', 'parent')", [topicId]);
+      const finish = (frame: CommandResult) => store.transaction(db => applyResult(db, frame, refs));
+      await store.transaction(db => requestNativeCommand(db, refs, topicId, branchId, "/rewind fork 2", "ready"));
+      await finish({ type: "command_result", command_id: branchId, status: "unknown" });
+      await assert.rejects(store.transaction(db => submit(db, refs, topicId, randomUUID(), "分支未确认", [], false)), { code: "NATIVE_COMMAND_PENDING" });
+      const branch = { topic_id: branchId, session_id: "branch-child", title: "分支", prefill: "第二轮问题" };
+      const frame: CommandResult = { type: "command_result", command_id: branchId, status: "ok", native_result: {
+        output: "已分支", branch: { ...branch, history: [{ role: "user", text: "第一轮问题" }, { role: "assistant", text: "第一轮回复" }] } } };
+      await assert.rejects(finish({ ...frame, native_result: { output: "", branch: { ...branch, session_id: "parent" } } }), { statusCode: 422 });
+      await Promise.all([finish(frame), finish(frame)]);
+      assert.deepEqual(await nativeCommandRequest(store, refs, topicId, branchId), { status: "ok", native_result: { output: "已分支", branch } });
+      assert.deepEqual((await store.query("SELECT data->>'text' AS text, created_at FROM messages WHERE topic_id=$1 ORDER BY position", [branchId])).rows,
+        [{ text: "第一轮问题", created_at: null }, { text: "第一轮回复", created_at: null }]);
+      await store.transaction(db => submit(db, refs, topicId, original, "排队消息", [], false));
+      await finish({ type: "command_result", command_id: original, status: "ok", admission_id: "queued-1" });
+      await store.transaction(db => requestNativeCommand(db, refs, topicId, editId, "/queue edit 1 新内容", "ready"));
+      const replacement = { previous_submission_id: original, submission_id: editId, admission_id: "queued-2", text: "新内容" };
+      const edited: CommandResult = { type: "command_result", command_id: editId, status: "ok",
+        native_result: { output: "已替换", queue_replacement: replacement } };
+      await assert.rejects(finish({ ...edited, native_result: { output: "", queue_replacement: { ...replacement, text: "其他内容" } } }), { statusCode: 422 });
+      await Promise.all([finish(edited), finish(edited)]);
+      assert.deepEqual(await nativeCommandRequest(store, refs, topicId, editId), { status: "ok", native_result: { output: "已替换" } });
+      assert.deepEqual((await store.query("SELECT id, data->>'status' AS status FROM submissions WHERE topic_id=$1 ORDER BY id=$2", [topicId, editId])).rows,
+        [{ id: original, status: "cancelled" }, { id: editId, status: "queued" }]);
+      assert.equal((await store.query("SELECT id FROM commands WHERE topic_id=$1 AND payload->>'kind'='submit'", [topicId])).rowCount, 1);
+    }
+    {
+      const topicId = randomUUID();
+      await store.query("INSERT INTO topics (id, profile_ref, title, status, session_id) VALUES ($1, 'work', 'MoA', 'ready', 'moa-session')", [topicId]);
+      const ask = (command: string, id = randomUUID()) =>
+        store.transaction((db) => requestNativeCommand(db, refs, topicId, id, command, "ready"));
+      const send = (message: string, id = randomUUID()) =>
+        store.transaction((db) => submit(db, refs, topicId, id, message, [], false));
+      const finish = (frame: CommandResult) => store.transaction((db) => applyResult(db, frame, refs));
+      const blocked = { code: "NATIVE_COMMAND_PENDING" };
+      const earlier = randomUUID();
+      await send("先前输入", earlier);
+      await assert.rejects(ask("/moa 等待空闲"), { code: "TOPIC_BUSY" });
+      await finish({ type: "command_result", command_id: earlier, status: "error", error: "测试未执行模型" });
+      const first = randomUUID();
+      await ask("/MOA\t多模型问题", first);
+      await Promise.all([assert.rejects(send("普通消息"), blocked), assert.rejects(ask("/context"), blocked),
+        assert.rejects(ask("/moa 另一条"), blocked), assert.rejects(store.transaction((db) =>
+          requestModel(db, refs, topicId, randomUUID(), { provider: "p", model: "m" })), blocked)]);
+      await finish({ type: "command_result", command_id: first, status: "unknown", error: "连接中断" });
+      await assert.rejects(send("普通消息"), /重新发送 \/moa/u);
+      const refused = randomUUID();
+      await ask("/moa 重试", refused);
+      await finish({ type: "command_result", command_id: refused, status: "ok", native_result: { output: "未准备一个新回合" } });
+      await assert.rejects(send("普通消息"), blocked);
+      const recovery = randomUUID();
+      await ask("/moa 恢复问题", recovery);
+      const result: CommandResult = { type: "command_result", command_id: recovery, status: "ok",
+        native_result: { output: "已提交" }, native_prompt: { text: "恢复问题", display: "/moa 恢复问题" } };
+      await Promise.all([finish(result), finish(result)]);
+      await send("普通消息");
+      const queue = await store.query(`SELECT payload->'body'->>'text' AS text FROM commands
+        WHERE topic_id = $1 AND payload->>'kind' = 'submit' ORDER BY position`, [topicId]);
+      assert.deepEqual(queue.rows.map(row => row.text), ["先前输入", "恢复问题", "普通消息"]);
     }
   } finally {
     await store.close();

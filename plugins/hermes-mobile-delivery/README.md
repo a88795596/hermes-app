@@ -79,7 +79,7 @@ hermes send --to bark '{"title":"早报","subtitle":"今日摘要","markdown":"*
 
 跨主机使用 HTTPS，并在反向代理转发 `/internal/inbox/v1/deliveries`、`/internal/attachments/v1/` 和 `/internal/profiles/v1/avatar`。文件上传使用同一个 BFF 域名和投递令牌，反向代理需允许至少 70 MiB 的 JSON 请求体。如果 BFF 在同一受信任的容器网络中独立运行，将其 `HOST` 设为 `0.0.0.0`，插件可用 `http://bff:4317/internal/inbox/v1/deliveries`，其中 `bff` 为 BFF 的服务名，端口与 BFF 的 `PORT` 一致。
 
-运行 `hermes send --to hermes_mobile "来自 Hermes 的测试消息"` 测试收件箱投递，或将定时任务的投递目标设为 `hermes_mobile`。已配置的收件箱默认目标也可写作 `hermes_mobile:1`。
+运行 `hermes send --to hermes_mobile "来自 Hermes 的测试消息"` 测试收件箱投递，或将定时任务的投递目标设为 `hermes_mobile`。默认目标最初为收件箱。App 可用 `/sethome` 将其切换到当前话题，或用 `/sethome inbox` 恢复收件箱。显式投递收件箱可使用 `hermes_mobile:inbox`。
 
 指定会话时使用与 Telegram 相同的 `平台:目标ID` 格式：
 
@@ -90,7 +90,7 @@ hermes mobile-send --to hermes_mobile:<session-id> --file /tmp/report.md
 
 请将 `<session-id>` 替换为该配置档案下已绑定到 App 会话的 Hermes 会话 ID（不是 App 的话题 UUID），执行时不要保留尖括号。目标 ID 允许字母、数字、下划线、点和连字符，首位必须是字母或数字，最多 512 字符；不支持额外的线程 ID。目标会话必须已就绪；不存在或属于其他配置档案时拒绝投递，不回退到收件箱。文件和正文会作为一条助手消息出现在该会话列表中，纯附件消息也会显示。会话投递沿用聊天同步，不产生收件箱记录或收件箱系统推送。
 
-连接器在每轮聊天通过 Hermes 原生的 `api_text`（Canonical）或 `instructions`（HTTP Runs）传入当前会话的投递目标，提示 Agent 优先投递到当前会话，并保留原始用户消息。命令示例显式带上当前 `--profile`，避免终端默认档案改变投递归属。用户明确要求收件箱时使用 `hermes_mobile`。已有的 `mobile_*` HTTP 会话中，`mobile-send` 省略 `--to` 也会从 Hermes 的当前会话环境选择目标；普通终端和定时任务默认收件箱。Canonical 会话使用连接器提供的显式 `--to hermes_mobile:<session-id>`，避免把其他本地 Hermes 会话误认为移动端会话。
+连接器在每轮聊天通过 Hermes 原生的 `api_text`（Canonical）或 `instructions`（HTTP Runs）传入当前会话的投递目标，提示 Agent 优先投递到当前会话，并保留原始用户消息。命令示例显式带上当前 `--profile`，避免终端默认档案改变投递归属。用户明确要求收件箱时使用 `hermes_mobile:inbox`。已有的 `mobile_*` HTTP 会话中，`mobile-send` 省略 `--to` 也会从 Hermes 的当前会话环境选择目标；普通终端和定时任务使用档案的默认投递目标。Canonical 会话使用连接器提供的显式 `--to hermes_mobile:<session-id>`，避免把其他本地 Hermes 会话误认为移动端会话。
 
 原生 `hermes send`、`send_message` 和定时任务的字母会话 ID 使用 Hermes 的平台目标解析扩展；较旧版本缺少该扩展时，使用 `hermes mobile-send --to hermes_mobile:<session-id>`。
 

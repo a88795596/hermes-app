@@ -6,13 +6,42 @@ import { haptic } from "../ui/haptics";
 import { Action, Icon, Notice, useTheme } from "../ui/theme";
 import { ComposerSheet, PickerRow } from "./composer-menu";
 
+function resolveModelCommand(command: string, catalog: ModelCatalog): ModelSelectionRequest | string {
+  const usage = "用法：/model 模型名称 [--provider 服务商] [--session 或 --global]";
+  if (/[\r\n\u2028\u2029]/u.test(command)) return usage;
+  const [, ...args] = command.trim().split(/[ \t]+/u);
+  let model: string | undefined;
+  let provider: string | undefined;
+  let global: boolean | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i];
+    if (token === "--provider") {
+      if (provider || !args[i + 1] || args[i + 1].startsWith("-")) return usage;
+      provider = args[++i];
+    } else if (token === "--global" || token === "--session") {
+      if (global !== undefined) return usage;
+      global = token === "--global";
+    } else {
+      if (model || token.startsWith("-")) return usage;
+      model = token;
+    }
+  }
+  if (!model) return usage;
+  const candidates = catalog.providers.filter((row) => (!provider || row.id === provider) && row.models.includes(model));
+  if (!candidates.length) return "当前模型目录中没有这项选择，请从列表选择模型。";
+  const match = candidates.find((row) => row.id === catalog.provider) ?? (candidates.length === 1 ? candidates[0] : undefined);
+  if (!match) return "多个服务商提供这个模型，请用 --provider 指定服务商，或从列表选择。";
+  return { model, provider: match.id, global: global ?? false };
+}
+
 export function ModelPicker({
-  enabled, unavailable, onClose, onRequest, onSelected, embedded, profileLabel,
+  enabled, unavailable, onClose, onRequest, onSelected, embedded, profileLabel, command,
 }: {
   enabled: boolean;
   unavailable?: string;
   embedded?: boolean;
   profileLabel?: string;
+  command?: string;
   onClose: () => void;
   onRequest: (requestId: string, selection: ModelSelectionRequest | undefined, signal: AbortSignal) => Promise<Exclude<ModelRequest, { status: "pending" }>>;
   onSelected: (result: Extract<ModelResult, { selection: ModelSelection }>, global: boolean) => void;
@@ -38,8 +67,20 @@ export function ModelPicker({
     setRetry(undefined);
     setScopeSelection(undefined);
     try {
-      const reply = await onRequest(id, selection, controller.signal);
+      let currentCatalog = catalog;
+      let reply = await onRequest(id, selection, controller.signal);
       if (controller.signal.aborted) return;
+      if (reply.status === "ok" && reply.model_result.type === "catalog") {
+        currentCatalog = reply.model_result.catalog;
+        setCatalog(currentCatalog);
+        if (!command || selection || !enabled) return;
+        const target = resolveModelCommand(command, currentCatalog);
+        if (typeof target === "string") { setError(target); return; }
+        selection = target;
+        id = randomUUID();
+        reply = await onRequest(id, selection, controller.signal);
+        if (controller.signal.aborted) return;
+      }
       if (reply.status !== "ok") {
         if (selection) haptic(reply.status === "unknown" ? "warning" : "error");
         setConfirmation(undefined);
@@ -47,9 +88,8 @@ export function ModelPicker({
         return;
       }
       const result = reply.model_result;
-      if (result.type === "catalog") {
-        setCatalog(result.catalog);
-      } else if (result.type === "confirmation" && selection) {
+      if (result.type === "catalog") return;
+      if (result.type === "confirmation" && selection) {
         haptic("warning");
         setConfirmation({ selection: { ...selection, confirm: result.confirm }, message: result.message });
       } else if (result.type !== "confirmation") {
@@ -59,7 +99,7 @@ export function ModelPicker({
           setError("服务端未确认默认模型已保存，请更新服务端和连接器后重试。");
           return;
         }
-        if (result.type === "selected" && (result.selection.provider !== catalog?.provider || result.selection.model !== catalog?.model)) haptic("success");
+        if (result.type === "selected" && (result.selection.provider !== currentCatalog?.provider || result.selection.model !== currentCatalog?.model)) haptic("success");
         onSelected(result, result.global === true);
       }
     } catch (failure) {

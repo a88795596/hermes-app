@@ -53,7 +53,7 @@ async function mount({ ready = true, call = async () => ({ topic, messages: [{ m
     if (name === "./sync/use-workspace") return { useWorkspace: () => workspace };
     if (name === "react-native") return {};
     if (name === "./ui/alerts") return { useAlert: () => alertApi };
-    if (name === "./ui/theme") return { useTheme: () => ({ colors: {}, styles: {} }) };
+    if (name === "./ui/theme") return { setAppSkin() {}, useTheme: () => ({ colors: {}, styles: {} }) };
     return {};
   });
   const signedIn = exports.WorkspaceProvider({ children: "Stack" }).props.children[1];

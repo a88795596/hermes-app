@@ -1,8 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { Command, CommandResult, ConnectorEvent, Control, DeliveryFrame, InboxDelivery, InboxItem, Message } from "@hermes-mobile/protocol";
-import { inboxTitle } from "@hermes-mobile/protocol";
+import { inboxTitle, isNativePromptCommand, nativePromptArgument } from "@hermes-mobile/protocol";
 import type { PoolClient } from "pg";
-import { touchTopic } from "./mutations.js";
+import { contextCommand, isMoaTurn, submit, touchTopic } from "./mutations.js";
 import { profileId, topicRow } from "./projections.js";
 import { queueInboxPush, queueTurnPush } from "./push.js";
 import { validateReceivedAttachments } from "./received-attachments.js";
@@ -52,7 +53,7 @@ export async function applyResult(db: PoolClient, frame: CommandResult, refs: Se
   }
   // 旧会话的后台报告可以补齐原请求；任何会话变更仍须匹配当前绑定。
   const historicalOutput = result?.status === "unknown" && payload.kind === "native_command"
-    && !/^\/(?:compress|compact|undo|new|reset)(?:[ \t]|$)/iu.test(payload.body.command)
+    && !contextCommand.test(payload.body.command)
     && ((frame.status === "ok" && frame.native_result !== undefined && Object.keys(frame.native_result).length === 1
       && Object.hasOwn(frame.native_result, "output")) || (frame.status === "error" && frame.native_result === undefined));
   if (payload.session_id && payload.session_id !== topic.session_id && !historicalOutput) invalid("命令绑定已不匹配。");
@@ -63,8 +64,30 @@ export async function applyResult(db: PoolClient, frame: CommandResult, refs: Se
   if (isNative && (frame.session_id !== undefined || frame.admission_id !== undefined || frame.control_status !== undefined)) {
     invalid("原生命令回执包含无关结果。");
   }
+  if (frame.native_prompt && (!isNative || frame.status !== "ok" || !frame.native_result
+    || Object.keys(frame.native_result).length !== 1 || !isNativePromptCommand(payload.body.command)
+    || (result && !/^\/retry(?:[ \t]|$)|^\/rewind[ \t]+#/iu.test(payload.body.command)))) {
+    invalid("此命令回执不能追加会话消息。");
+  }
   const reset = frame.native_result?.reset === true;
-  if (frame.native_result?.confirmation !== undefined && (!isNative || !/^\/(?:new|reset|undo)(?:[ \t]|$)/iu.test(payload.body.command)
+  const branch = frame.native_result?.branch;
+  if (branch && (!isNative || !/^\/(?:branch|fork)(?:[ \t]|$)|^\/rewind[ \t]+fork(?:[ \t]|$)/iu.test(payload.body.command)
+    || !payload.session_id || branch.session_id === payload.session_id || branch.topic_id !== frame.command_id || branch.topic_id === topic.id
+    || Object.keys(frame.native_result!).length !== 2)) invalid("此命令不能创建分支话题。");
+  if (frame.native_prompt && isNative) {
+    const requested = nativePromptArgument(payload.body.command);
+    if (requested !== undefined && (frame.native_prompt.display !== requested || frame.native_prompt.text !== requested)) {
+      invalid("排队或补充指令的消息与请求不匹配。");
+    }
+  }
+  if (frame.native_result?.prefill !== undefined) {
+    const edit = isNative && /^\/rewind[ \t]+[1-9][0-9]*[ \t]*$/iu.test(payload.body.command)
+      && /^\/rewind #[1-9][0-9]* /u.test(frame.native_result.prefill) && Object.keys(frame.native_result).length === 2;
+    if (!edit && (!frame.native_result.rewound_turns || frame.native_result.confirmation !== undefined)) {
+      invalid("草稿必须引用本次选中或撤回的输入。");
+    }
+  }
+  if (frame.native_result?.confirmation !== undefined && (!isNative || !/^\/(?:new|reset|undo)(?:[ \t]|$)|^\/(?:queue|q)[ \t]+(?:rm[ \t]+[1-9]\d*|clear)[ \t]*$/iu.test(payload.body.command)
     || frame.native_result.session_id !== undefined || frame.native_result.reset !== undefined
     || frame.native_result.rewound_turns !== undefined || frame.native_result.title !== undefined)) {
     invalid("原生命令确认回执不能包含执行结果。");
@@ -76,7 +99,7 @@ export async function applyResult(db: PoolClient, frame: CommandResult, refs: Se
     invalid("原生命令不能修改话题标题。");
   }
   if (frame.native_result?.session_id !== undefined && (!isNative || (!reset && !/^\/(?:compress|compact)(?:[ \t]|$)/iu.test(payload.body.command))
-    || !payload.session_id || frame.native_result.session_id === payload.session_id)) invalid("原生命令不能旋转会话绑定。");
+    || !payload.session_id || (!reset && frame.native_result.session_id === payload.session_id))) invalid("原生命令不能旋转会话绑定。");
   if (frame.native_result?.rewound_turns !== undefined && (!isNative || !/^\/undo(?:[ \t]|$)/iu.test(payload.body.command))) {
     invalid("原生命令不能撤回上下文。");
   }
@@ -104,6 +127,33 @@ export async function applyResult(db: PoolClient, frame: CommandResult, refs: Se
     // 清理旧版待发队列里遗留的暂存副本。
     if (payload.body.attachments) await db.query("DELETE FROM submission_attachments WHERE submission_id = $1", [frame.command_id]);
   } else if (isNative) {
+    const replacement = frame.native_result?.queue_replacement;
+    if (replacement) {
+      const edit = /^\/(?:queue|q)[ \t]+edit[ \t]+[1-9]\d*[ \t]+(.+)$/iu.exec(payload.body.command);
+      if (!edit || edit[1].trim() !== replacement.text || replacement.submission_id !== frame.command_id
+        || replacement.previous_submission_id === frame.command_id || Object.keys(frame.native_result!).length !== 2) {
+        invalid("排队消息替换结果与请求不匹配。");
+      }
+      const old = await db.query("SELECT id FROM submissions WHERE topic_id = $1 AND id = $2 AND data->>'status' IN ('queued','cancelled')",
+        [topic.id, replacement.previous_submission_id]);
+      if (!old.rowCount) invalid("原排队消息与当前话题不匹配。");
+      await applySubmission(db, topic.id, replacement.previous_submission_id, "cancelled");
+      const mid = randomUUID();
+      await db.query("INSERT INTO messages (id, topic_id, data) VALUES ($1, $2, $3)", [mid, topic.id,
+        { message_id: mid, role: "user", text: replacement.text, status: "queued", submission_id: replacement.submission_id }]);
+      await db.query("INSERT INTO submissions (id, topic_id, message_id, data) VALUES ($1, $2, $3, $4)",
+        [replacement.submission_id, topic.id, mid, { status: "queued", admission_id: replacement.admission_id }]);
+      await touchTopic(db, topic.id);
+    }
+    if (branch) {
+      await db.query("INSERT INTO topics (id, profile_ref, title, status, session_id) VALUES ($1, $2, $3, 'ready', $4)",
+        [branch.topic_id, topic.profile_ref, branch.title, branch.session_id]);
+      for (const entry of branch.history ?? []) {
+        const id = randomUUID();
+        await db.query("INSERT INTO messages (id, topic_id, data, created_at) VALUES ($1, $2, $3, NULL)",
+          [id, branch.topic_id, { ...entry, message_id: id, status: "final" }]);
+      }
+    }
     if (frame.native_result?.session_id !== undefined) {
       const updated = await db.query(`UPDATE topics SET session_id = $2, updated_at = clock_timestamp()
         WHERE id = $1 AND profile_ref = $3 AND session_id = $4`,
@@ -112,7 +162,10 @@ export async function applyResult(db: PoolClient, frame: CommandResult, refs: Se
       topic.session_id = frame.native_result.session_id;
     }
     if (reset) {
-      await db.query("UPDATE topics SET reasoning_effort = NULL, reasoning_status = NULL WHERE id = $1", [topic.id]);
+      // Canonical 重置同一路由的上下文时保留 Hermes 的会话模型与思考设置。
+      if (frame.native_result?.session_id !== payload.session_id) {
+        await db.query("UPDATE topics SET reasoning_effort = NULL, reasoning_status = NULL WHERE id = $1", [topic.id]);
+      }
       await db.query("UPDATE controls SET data = data || '{\"status\":\"closed\"}'::jsonb WHERE topic_id = $1 AND data->>'status' <> 'closed'", [topic.id]);
     }
     if (frame.native_result?.title !== undefined) {
@@ -137,6 +190,18 @@ export async function applyResult(db: PoolClient, frame: CommandResult, refs: Se
     if (result.rowCount) await touchTopic(db, topic.id);
   }
   await db.query("UPDATE commands SET result = $2 WHERE id = $1", [frame.command_id, frame]);
+  if (frame.native_prompt) {
+    if (payload.kind === "native_command" && isMoaTurn(payload.body.command)) {
+      // A repeated /moa before a turn preserves Hermes' earliest model restore
+      // snapshot. Release earlier uncertain attempts only with a new, confirmed
+      // turn in that same session; a plain text refusal cannot release them.
+      await db.query(`UPDATE commands SET receipt = receipt - 'moa_turn'
+        WHERE topic_id = $1 AND payload->>'session_id' = $2 AND receipt ? 'moa_turn'
+        AND result->>'status' = 'unknown'`, [topic.id, payload.session_id]);
+    }
+    // Release the command and enqueue its next turn in the same transaction.
+    await submit(db, refs, topic.id, randomUUID(), frame.native_prompt.text, [], false, frame.native_prompt.display);
+  }
   return topic;
 }
 

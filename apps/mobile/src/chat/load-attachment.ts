@@ -144,3 +144,20 @@ function uniqueFilename(name: string, taken: Set<string>): string {
   }
   throw new Error("目标文件夹中有过多同名文件，请选择其他位置。");
 }
+
+export async function saveChatFile(name: string, mime: string, body: string) {
+  let directory: Directory;
+  try { directory = await Directory.pickDirectoryAsync(); }
+  catch (failure) {
+    if (failure instanceof Error && /cancelled|canceled/iu.test(failure.message)) return false;
+    throw failure;
+  }
+  const filename = uniqueFilename(safeFilename(name), new Set(directory.list().map((file) => file.name)));
+  const file = directory.createFile(filename, mime);
+  try { await file.write(body); }
+  catch (failure) {
+    try { file.delete(); } catch { /* 目录可能已经关闭。 */ }
+    throw failure;
+  }
+  return true;
+}

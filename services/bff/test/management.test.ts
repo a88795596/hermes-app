@@ -30,8 +30,9 @@ async function setup() {
   const call = (url: string, payload: object = {}, token?: string) => app.inject({
     method: "POST", url, payload, headers: token ? { authorization: `Bearer ${token}` } : {},
   });
-  const connect = (management: boolean) => app.injectWS("/internal/connector/v1/events", { headers: {
+  const connect = (management: boolean, nous = false) => app.injectWS("/internal/connector/v1/events", { headers: {
     authorization: `Bearer ${connectorToken}`, ...(management && { "x-hermes-mobile-management": "1" }),
+    ...(nous && { "x-hermes-mobile-nous-login": "1" }),
   } });
   return { app, call, connect };
 }
@@ -60,7 +61,29 @@ test("管理请求返回所选配置档案的实时结果", async (t) => {
   assert.equal(result.statusCode, 200);
   assert.deepEqual(result.json().data, { profile: "work", operation: "cron.list" });
   assert.equal(result.headers["cache-control"], "no-store");
+  assert.equal((await call(manage("work", "nous.start"), {}, deviceToken)).statusCode, 503);
   assert.equal((await call(manage("work", "cron.list"), { profile: "outside" }, deviceToken)).statusCode, 422);
+});
+
+test("设备码仅在配对设备、授权档案和新版管理通道之间即时转发", async (t) => {
+  const { app, call, connect } = await setup();
+  t.after(() => app.close());
+  const socket = await connect(true, true);
+  t.after(() => socket.terminate());
+  const status = await app.inject({ url: "/mobile/v1/status", headers: { authorization: `Bearer ${deviceToken}` } });
+  assert.equal(status.json().data.nous_login_supported, true);
+  assert.equal((await call(manage("work", "nous.start"))).statusCode, 401);
+  assert.equal((await call(manage("outside", "nous.start"), {}, deviceToken)).statusCode, 404);
+  socket.once("message", (raw) => {
+    const frame = JSON.parse(String(raw));
+    assert.equal(frame.profile_ref, "work");
+    assert.equal(frame.operation, "nous.start");
+    socket.send(JSON.stringify({ type: "management_result", request_id: frame.request_id, ok: true, data: { code: "ABCD" } }));
+  });
+  const result = await call(manage("work", "nous.start"), {}, deviceToken);
+  assert.equal(result.statusCode, 200);
+  assert.equal(result.headers["cache-control"], "no-store");
+  assert.deepEqual(result.json().data, { code: "ABCD" });
 });
 
 test("旧版连接器无需声明管理能力即可连接", async (t) => {

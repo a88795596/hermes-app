@@ -59,6 +59,16 @@ export function tuiCommandList(value: unknown): NativeCommand[] {
         supported: false, unavailable_reason: unavailable };
     });
   });
+  // The TUI omits messaging-only commands from its visible categories. The
+  // same catalog still declares their registry entries in its commands map.
+  const registered = object(raw.commands);
+  const used = new Set(commands.flatMap(entry => [entry.name, ...entry.aliases]));
+  for (const [name, description] of [['commands', '浏览命令'], ['approve', '批准当前会话的请求'], ['deny', '拒绝当前会话的请求']]) {
+    if (registered && Object.hasOwn(registered, `/${name}`) && !used.has(name)) {
+      commands.push({ name, description, category: name === 'commands' ? 'Info' : 'Session',
+        aliases: [], supported: false, unavailable_reason: unavailable });
+    }
+  }
   return nativeCommandList(commands);
 }
 
@@ -208,11 +218,12 @@ export function createNativeCommands(origin: string, tokens: string | Readonly<R
         ...(data.service_tier !== undefined && { service_tier: data.service_tier as 'priority' | null }) };
     },
     async execute(profile: string, sessionId: string, requestId: string, command: string, signal?: AbortSignal,
-      approval?: 'once' | 'always', model?: string): Promise<NativeCommandResult> {
+      approval?: 'once' | 'always', model?: string, storedSessionId?: string): Promise<NativeCommandResult> {
       let data: JsonObject;
       try {
         data = await request(profile, { kind: 'execute', request_id: requestId, session_id: sessionId, command,
-          ...(approval && { approval }), ...(model !== undefined && { model }) }, signal);
+          ...(approval && { approval }), ...(model !== undefined && { model }),
+          ...(storedSessionId !== undefined && { stored_session_id: storedSessionId }) }, signal);
       } catch (error) {
         if (error instanceof NativeCommandFailure) throw error;
         if (error instanceof QueryUnavailable) throw new NativeCommandFailure('请更新并启用 Hermes 移动端命令插件。');

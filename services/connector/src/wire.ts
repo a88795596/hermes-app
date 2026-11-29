@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { AttachmentReference, BridgeFrame, Command, CommandResult } from '@hermes-mobile/protocol';
-import { isAttachmentMime, isAttachmentName, isManagementOperation, isReasoningEffort, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES,
+import { isAttachmentMime, isAttachmentName, isManagementOperation, isReasoningEffort, MAX_NATIVE_PROMPT_BYTES, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_TOTAL_BYTES, MAX_CONTROL_ANSWER_BYTES } from '@hermes-mobile/protocol';
 import { object } from './gateway.js';
 
@@ -78,12 +78,14 @@ export function bridgeFrame(source: string): BridgeFrame {
   const session_id = frame.session_id;
   switch (frame.kind) {
     case 'native_command':
-      if (Object.keys(body).every((key) => key === 'command' || key === 'approval')
+      if (Object.keys(body).every((key) => key === 'command' || key === 'approval' || key === 'confirmation_id')
         && (body.approval === undefined || body.approval === 'once' || body.approval === 'always')
+        && (body.confirmation_id === undefined || (body.approval !== undefined && uuid(body.confirmation_id)))
         && text(body.command, 8 * 1024) && /^\/\S/u.test(body.command)
         && !/[\r\n\u2028\u2029]/u.test(body.command)) {
         return { ...base, session_id, kind: 'native_command', body: { command: body.command,
-          ...(body.approval === undefined ? {} : { approval: body.approval }) } };
+          ...(body.approval === undefined ? {} : { approval: body.approval }),
+          ...(body.confirmation_id === undefined ? {} : { confirmation_id: body.confirmation_id }) } };
       }
       break;
     case 'watch':
@@ -109,9 +111,11 @@ export function bridgeFrame(source: string): BridgeFrame {
     case 'submit': {
       const attachments = attachmentReferences(body.attachments);
       if (body.submission_id === command_id && text(body.text, 256 * 1024, attachments.length > 0)
-        && (body.steer_if_running === undefined || body.steer_if_running === true)) {
+        && (body.steer_if_running === undefined || body.steer_if_running === true)
+        && (body.display === undefined || (!attachments.length && !body.steer_if_running && text(body.display, MAX_NATIVE_PROMPT_BYTES)))) {
         return { ...base, session_id, kind: 'submit', body: {
           submission_id: command_id, text: body.text, ...(attachments.length && { attachments }),
+          ...(body.display !== undefined && { display: body.display }),
           ...(body.steer_if_running === true && { steer_if_running: true }),
         } };
       }

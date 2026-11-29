@@ -48,6 +48,9 @@ function mount(props) {
         useTheme: () => ({ colors: { tint: "highlight" }, styles: { caption: { color: "#735F50", fontSize: 13 } } }), Action: "Action", CloseButton: "CloseButton",
         Field: "Field", Icon: "Icon", Notice: "Notice",
       };
+      case "./client-commands": return require("../src/chat/client-commands.ts");
+      case "./client-actions": return { ClientCommandPanel: "ClientCommandPanel", BatteryLabel: "BatteryLabel", deviceCommandAvailable: () => true };
+      case "./nous-login": return { NousLogin: "NousLogin" };
       case "./composer-menu": return { reasoningLabels: {} };
       case "./answer-markdown": return { AnswerMarkdown: "AnswerMarkdown" };
       case "./approval-content": return { ApprovalContent: "ApprovalContent" };
@@ -89,6 +92,34 @@ const message = (tree, id) => find(tree, (node) => node.key === id);
 const layout = (node, y) => node.props.onLayout?.({ nativeEvent: { layout: { y } } });
 const reply = (message_id) => ({ message_id, role: "assistant", status: "final", text: message_id });
 const scrollEvent = (y) => ({ nativeEvent: { contentSize: { height: 1600 }, layoutMeasurement: { height: 600 }, contentOffset: { y } } });
+
+test("原生会话只捕获外接鼠标中键拖动，保持触摸、笔、左键与系统滚轮原状", () => {
+  const input = props();
+  input.workspace.displaySettings = { mouse: "buttons" };
+  const app = mount(input);
+  const scroll = transcript(app.render()).props;
+  scroll.onScroll(scrollEvent(200));
+  const before = app.calls.length;
+  const captured = [];
+  const pointer = (pointerType, button, clientY, buttons) => ({
+    nativeEvent: { pointerType, button, buttons, pointerId: 12, clientY }, stopPropagation() {},
+    currentTarget: { setPointerCapture: (id) => captured.push(id) },
+  });
+  for (const type of ["touch", "pen"]) scroll.onPointerDownCapture(pointer(type, 1, 50, 4));
+  scroll.onPointerDownCapture(pointer("mouse", 0, 50, 1));
+  scroll.onPointerMoveCapture(pointer("mouse", -1, 20, 1));
+  assert.deepEqual(captured, []);
+  assert.equal(app.calls.length, before);
+  scroll.onPointerDownCapture(pointer("mouse", 1, 50, 4));
+  scroll.onPointerMoveCapture(pointer("mouse", -1, 25, 4));
+  assert.deepEqual(captured, [12]);
+  assert.deepEqual(app.calls.at(-1), { kind: "message", y: 225, animated: false });
+  scroll.onPointerCancelCapture(pointer("mouse", 1, 25, 0));
+  scroll.onPointerMoveCapture(pointer("mouse", -1, 10, 4));
+  assert.equal(app.calls.length, before + 1);
+  input.workspace.displaySettings.mouse = "off";
+  assert.equal(transcript(app.render()).props.onPointerDownCapture, undefined);
+});
 function props(overrides = {}) {
   return { id: "topic", topic: { status: "ready" }, draft: "下一条", attachments: [], session: {},
     workspace: { ready: true, network: "online", connector_online: true, reasoning_supported: true,

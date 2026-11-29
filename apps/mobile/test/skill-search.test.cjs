@@ -26,6 +26,7 @@ async function mountSkills(skills) {
   }).outputText;
   const exports = {};
   const modules = {
+    "./client-commands": require("../src/chat/client-commands.ts"),
     "expo-crypto": { randomUUID() {} },
     "react": {
       useState(initial) {

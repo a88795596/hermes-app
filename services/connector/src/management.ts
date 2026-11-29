@@ -4,6 +4,10 @@ import { managementOperations, managementTimeout, type ManagementRequest, type M
 import { load } from 'js-yaml';
 import { object, type JsonObject } from './gateway.js';
 import { boundedText } from './wire.js';
+import { createDashboardUpdate, type HostUpdate } from './dashboard-update.js';
+import { NativeCommandFailure } from './native-commands.js';
+
+export type DashboardManagement = ((frame: ManagementRequest) => Promise<ManagementResult>) & { updateHost?: HostUpdate };
 
 type Method = 'GET' | 'POST' | 'PUT' | 'DELETE';
 const levels = ['DEBUG', 'INFO', 'WARNING', 'ERROR'];
@@ -170,17 +174,18 @@ function filteredLogTail(raw: string, partial: boolean, level: string, component
   }).slice(-lines);
 }
 
-export function createDashboardManagement(origin: string, token: string) {
+export function createDashboardManagement(origin: string, token: string): DashboardManagement {
   const address = URL.parse(origin);
   if (!address || !['http:', 'https:'].includes(address.protocol) || !['127.0.0.1', '[::1]', 'localhost'].includes(address.hostname)
     || address.username || address.password || address.pathname !== '/' || address.search || address.hash || !/^[\x21-\x7e]+$/u.test(token)) {
     throw new Error('Hermes 管理功能需要回环地址上的控制台 URL 和会话令牌');
   }
   const dashboardOrigin = address.origin;
+  const logins = new Map<string, { profile: string; expires: number }>();
   let writing = false;
   const installs = new Map<string, { name: string; profile: string; pid: number; since: number }>();
 
-  return async function run(frame: ManagementRequest): Promise<ManagementResult> {
+  async function run(frame: ManagementRequest): Promise<ManagementResult> {
     const base = { type: 'management_result' as const, request_id: frame.request_id };
     const { operation, profile_ref, input } = frame;
     const write = managementOperations[operation] === 'write';
@@ -208,7 +213,7 @@ export function createDashboardManagement(origin: string, token: string) {
       const detail = object(await readJson(response, 8192).catch(() => undefined))?.detail;
       if ([400, 404, 409, 422, 429].includes(response.status)) {
         // FastAPI 的校验详情可能回显只写字段。
-        const secret = ['model.set', 'model.key', 'mcp.add', 'mcp.edit', 'mcp.token', 'mcp.install'].includes(operation);
+        const secret = operation.startsWith('nous.') || ['model.set', 'model.key', 'mcp.add', 'mcp.edit', 'mcp.token', 'mcp.install'].includes(operation);
         const message = `Hermes 拒绝了请求（${response.status}）。`;
         throw new Refusal(response.status, !secret && typeof detail === 'string' && detail.trim()
           ? `${message}\n${boundedText(detail, 1800)}` : message);
@@ -303,6 +308,34 @@ export function createDashboardManagement(origin: string, token: string) {
 
     async function perform(): Promise<unknown> {
       switch (operation) {
+        case 'nous.start': {
+          fields(input, []);
+          for (const [id, login] of logins) if (login.expires <= Date.now()) logins.delete(id);
+          if (logins.size >= 64) throw new Refusal(429, '等待中的登录过多，请稍后重试。');
+          const data = object(await request('POST', '/providers/oauth/nous/start'));
+          const url = typeof data?.verification_url === 'string' ? URL.parse(data.verification_url) : undefined;
+          if (data?.flow !== 'device_code' || !url || url.protocol !== 'https:' || url.username || url.password ||
+            typeof data.user_code !== 'string' || !/^[A-Za-z0-9 -]{2,64}$/u.test(data.user_code) ||
+            typeof data.session_id !== 'string' || !/^[A-Za-z0-9_-]{16,128}$/u.test(data.session_id) ||
+            typeof data.expires_in !== 'number' || !Number.isSafeInteger(data.expires_in) || data.expires_in <= 0 || data.expires_in > 3600) throw new Error('登录响应无效');
+          logins.set(data.session_id, { profile: profile_ref, expires: Date.now() + data.expires_in * 1000 });
+          return { session_id: data.session_id, url: url.href, code: data.user_code, expires_in: data.expires_in,
+            interval: Math.min(30, Math.max(2, Number(data.poll_interval) || 5)) };
+        }
+        case 'nous.poll': case 'nous.cancel': {
+          fields(input, ['session_id']);
+          const id = text(input.session_id, '登录会话', 128);
+          const login = logins.get(id);
+          if (!login || login.profile !== profile_ref || login.expires <= Date.now()) throw new Refusal(404, '登录已过期，请重新开始。');
+          if (operation === 'nous.cancel') {
+            await request('DELETE', `/providers/oauth/sessions/${id}`);
+            logins.delete(id);
+            return { status: 'cancelled' };
+          }
+          const data = object(await request('GET', `/providers/oauth/nous/poll/${id}`));
+          if (data?.session_id !== id || typeof data.status !== 'string' || !['pending', 'approved', 'denied', 'expired', 'cancelled', 'error'].includes(data.status)) throw new Error('登录状态无效');
+          return { status: data.status };
+        }
         case 'cron.list':
           fields(input, []);
           return request('GET', '/cron/jobs');
@@ -578,5 +611,26 @@ export function createDashboardManagement(origin: string, token: string) {
     } finally {
       if (write) writing = false;
     }
-  };
+  }
+  // Host upgrades are intentionally not ordinary profile management operations.
+  // Only the slash handler can arm and consume a session-bound confirmation.
+  const updateHost = createDashboardUpdate(async (method, path) => {
+    try {
+      const response = await fetch(new URL('/api' + path, dashboardOrigin), { method, redirect: 'error',
+        signal: AbortSignal.timeout(28_000), headers: { Accept: 'application/json', 'X-Hermes-Session-Token': token } });
+      if (!response.ok) {
+        await response.body?.cancel();
+        if ([401, 403].includes(response.status)) throw new NativeCommandFailure('Hermes 控制台拒绝了连接器的升级管理凭据。');
+        if (response.status === 404) throw new NativeCommandFailure('此 Hermes 控制台未开放升级管理接口。');
+        throw new Error('Dashboard update request failed');
+      }
+      const data = object(await readJson(response, 1024 * 1024));
+      if (!data) throw new Error('Invalid dashboard update response');
+      return data;
+    } catch (error) {
+      if (method === 'POST' || error instanceof NativeCommandFailure) throw error;
+      throw new NativeCommandFailure('无法读取 Hermes 控制台的主机升级信息。');
+    }
+  });
+  return Object.assign(run, { updateHost });
 }

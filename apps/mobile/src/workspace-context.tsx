@@ -9,7 +9,7 @@ import { loadSession, saveSession, type Session } from "./auth/session";
 import { enablePushNotifications, observeNotificationOpens, pushAvailable } from "./notifications";
 import { pairDevice } from "./sync/api";
 import { useWorkspace } from "./sync/use-workspace";
-import { useTheme } from "./ui/theme";
+import { setAppSkin, useTheme } from "./ui/theme";
 import { useAlert } from "./ui/alerts";
 
 export type Section = "topics" | "inbox" | "settings";
@@ -21,6 +21,11 @@ function useSignedInWorkspace(session: Session, onSignOut: () => Promise<void>) 
   const [profileId, setProfileId] = useState<string>();
   const workspace = useWorkspace(session, topicId, topicId !== null && typeof params.newProfileId === "string",
     !params.page && section === "topics" ? { profileId } : undefined);
+  const skin = workspace.displaySettings?.skin;
+  useEffect(() => {
+    setAppSkin(skin);
+    return () => setAppSkin("system");
+  }, [skin]);
   const [inboxProfileId, setInboxProfileId] = useState<string>();
   const [inboxItem, setInboxItem] = useState<InboxItem>();
   const [drafts, setDrafts] = useState<Record<string, string>>({});

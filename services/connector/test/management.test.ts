@@ -47,6 +47,103 @@ async function dashboard(t: TestContext, respond: (method: string, url: string, 
   return { run, requests };
 }
 
+test('主机升级校验控制台所属档案、Git 安装与两次检查的目标，确认只能触发一次', async t => {
+  let method = 'git';
+  let version = '0.15';
+  let rollback = false;
+  let refuse = false;
+  const action = 'a1'.repeat(16);
+  const { run, requests } = await dashboard(t, (verb, path) => {
+    if (path === '/api/profiles') return { profiles: [{ name: 'work', path: '/profiles/work' }, { name: 'secondary', path: '/profiles/secondary' }] };
+    if (path === '/api/profiles/active') return { current: 'work', active: 'secondary' };
+    if (path === '/api/hermes/update/check?force=true') return { install_method: method, current_version: '0.14', behind: 2,
+      can_apply: method === 'git', update_available: true, source_version: version, rollback_to: rollback ? version : null };
+    if (path === '/api/hermes/update') {
+      assert.equal(verb, 'POST');
+      return refuse ? { ok: false, error: 'dashboard_update_managed_externally' } : { ok: true, pid: 138, name: 'hermes-update', action_id: action };
+    }
+    throw Error(path);
+  });
+  const update = (args: string, profile = 'work', session = 'sid') => run.updateHost!(profile, '/profiles/' + profile, session, args);
+  const token = async () => {
+    const notice = await update('apply');
+    assert.match(notice, /所有档案.*重启/u);
+    const match = /\/update confirm ([a-f0-9-]{36})/u.exec(notice);
+    assert.ok(match);
+    return 'confirm ' + match[1];
+  };
+  assert.match(await update('check'), /apply/u);
+  for (method of ['docker', 'managed-runtime', 'nix', 'apt', 'desktop-app']) {
+    await assert.rejects(update('apply'), /主机管理/u);
+  }
+  method = 'git';
+  await assert.rejects(update('apply', 'secondary'), /控制台所属/u);
+  await assert.rejects(run.updateHost!('work', '/wrong/host/work', 'sid', 'apply'), /不匹配/u);
+  const old = await token();
+  await assert.rejects(update(old, 'work', 'other-session'), /失效/u);
+  version = '0.16';
+  await assert.rejects(update(old), /目标已变化/u);
+  assert.ok(!requests.some(item => item.startsWith('POST ')));
+  rollback = true;
+  assert.match(await update('apply'), /回退到 0.16/u);
+  const confirmation = await token();
+  const results = await Promise.allSettled([update(confirmation), update(confirmation)]);
+  assert.equal(results.filter(row => row.status === 'fulfilled' && row.value.includes(action)).length, 1);
+  assert.equal(requests.filter(item => item === 'POST /api/hermes/update').length, 1);
+  refuse = true;
+  const rejected = await token();
+  await assert.rejects(update(rejected), /拒绝执行/u);
+  await assert.rejects(update(rejected), /失效/u);
+  assert.equal(requests.filter(item => item === 'POST /api/hermes/update').length, 2);
+});
+
+test('升级连接中断保留未知结果，按操作编号查询官方完成回执', async t => {
+  const expected = 'bc'.repeat(16);
+  let receipt: Record<string, unknown> = { action_id: 'a0'.repeat(16), outcome: 'success' };
+  let running = true;
+  const { run, requests } = await dashboard(t, (_verb, path) => {
+    if (path === '/api/profiles') return { profiles: [{ name: 'work', path: '/profiles/work' }] };
+    if (path === '/api/profiles/active') return { current: 'work' };
+    if (path === '/api/hermes/update/check?force=true') return { install_method: 'git', current_version: '1.2', can_apply: true, update_available: true };
+    if (path === '/api/actions/hermes-update/status?lines=1') return { name: 'hermes-update', running, receipt };
+    throw Error('模拟失去 POST 回执');
+  });
+  const update = (args: string) => run.updateHost!('work', '/profiles/work', 'sid', args);
+  const confirmation = (await update('apply')).match(/confirm [a-f0-9-]{36}/u)![0];
+  await assert.rejects(update(confirmation), error => error instanceof Error && 'status' in error && error.status === 'unknown');
+  await assert.rejects(update(confirmation), /失效/u);
+  assert.equal(requests.filter(item => item.startsWith('POST ')).length, 1);
+  assert.match(await update('status'), /正在升级/u);
+  assert.match(await update('status ' + expected), /尚未提供此编号的完成回执/u);
+  running = false;
+  receipt = { action_id: expected, outcome: 'partial' };
+  assert.match(await update('status ' + expected), /部分完成/u);
+  receipt = { action_id: expected, outcome: 'success', post_version: '1.3', followups: [{ step: 'restart' }] };
+  assert.match(await update('status ' + expected), /1\.3.*待处理/u);
+});
+
+test('Nous 登录只返回设备确认所需字段，轮询与取消绑定同一档案', async (t) => {
+  const id = 'a_test_device_login_123';
+  const { run, requests } = await dashboard(t, (method, path) => {
+    assert.ok(path.endsWith('?profile=work'));
+    if (method === 'POST') return { session_id: id, flow: 'device_code', verification_url: 'https://portal.example/device',
+      user_code: 'ABCD-EFGH', device_code: 'private-token', expires_in: 600, poll_interval: 3 };
+    if (method === 'GET') return { session_id: id, status: 'approved', account_email: 'private@example.com', access_token: 'private-token' };
+    return {};
+  });
+  const start = await run(frame('nous.start'));
+  assert.deepEqual(start.ok && start.data, { session_id: id, url: 'https://portal.example/device', code: 'ABCD-EFGH', expires_in: 600, interval: 3 });
+  for (const operation of ['nous.poll', 'nous.cancel'] as const) {
+    assert.equal((await run(frame(operation, { session_id: id }, 'other'))).ok, false);
+  }
+  const poll = await run(frame('nous.poll', { session_id: id }));
+  assert.deepEqual(poll.ok && poll.data, { status: 'approved' });
+  assert.equal((await run(frame('nous.cancel', { session_id: id }))).ok, true);
+  assert.equal((await run(frame('nous.poll', { session_id: id }))).ok, false);
+  assert.deepEqual(requests, ['POST /api/providers/oauth/nous/start?profile=work', 'GET /api/providers/oauth/nous/poll/' + id + '?profile=work',
+    'DELETE /api/providers/oauth/sessions/' + id + '?profile=work']);
+});
+
 test('定时任务编辑仅作用于选定配置档案，并拒绝覆盖档案或修改只读字段', async (t) => {
   const { run, requests } = await dashboard(t, (method, url, body) => {
     assert.equal(method, 'PUT');

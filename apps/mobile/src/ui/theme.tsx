@@ -1,6 +1,6 @@
 import { SymbolView, type AndroidSymbol, type SFSymbol } from "expo-symbols";
-import { useState, type ReactNode } from "react";
-import { Platform, Pressable, StyleSheet, Text, TextInput, View, useColorScheme, type StyleProp, type TextInputProps, type ViewStyle } from "react-native";
+import { useState, useSyncExternalStore, type ReactNode } from "react";
+import { Appearance, Platform, Pressable, StyleSheet, Text, TextInput, View, useColorScheme, type StyleProp, type TextInputProps, type ViewStyle } from "react-native";
 import { errorLabel } from "./text";
 import { haptic, type HapticKind } from "./haptics";
 
@@ -96,8 +96,27 @@ export function Icon({ name, size = 22, color }: { name: IconName; size?: number
   return <SymbolView name={{ ios, android: material, web: material }} size={size} tintColor={color} weight="medium" accessible={false} />;
 }
 
+let selectedScheme: "light" | "dark" | undefined;
+const schemeListeners = new Set<() => void>();
+const getSelectedScheme = () => selectedScheme;
+const getServerScheme = () => undefined;
+function subscribeScheme(callback: () => void) {
+  schemeListeners.add(callback);
+  return () => { schemeListeners.delete(callback); };
+}
+
+export function setAppSkin(skin?: "light" | "dark" | "system") {
+  const next = skin === "light" || skin === "dark" ? skin : undefined;
+  if (next === selectedScheme) return;
+  selectedScheme = next;
+  Appearance?.setColorScheme?.(next ?? "auto");
+  for (const listener of schemeListeners) listener();
+}
+
 export function useTheme() {
-  const dark = useColorScheme() === "dark";
+  const skin = useSyncExternalStore(subscribeScheme, getSelectedScheme, getServerScheme);
+  const system = useColorScheme();
+  const dark = (skin ?? system) === "dark";
   return dark ? darkTheme : lightTheme;
 }
 

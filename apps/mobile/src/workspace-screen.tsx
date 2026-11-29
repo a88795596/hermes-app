@@ -147,6 +147,16 @@ function Workspace() {
     setError(undefined);
   }, [router, setError, setSection]);
 
+  const openChatTopic = useCallback((topicId: string, prefill?: string) => {
+    if (prefill) setDrafts((current) => current[topicId]?.trim() ? current : { ...current, [topicId]: prefill });
+    Keyboard.dismiss();
+    router.push({ pathname: "/[page]", params: { page: "conversation", topicId } });
+  }, [router, setDrafts]);
+  const exitChat = useCallback(() => {
+    Keyboard.dismiss();
+    router.replace({ pathname: "/[page]", params: { page: "topics" } });
+  }, [router]);
+
   const goBack = useCallback(() => {
     Keyboard.dismiss();
     router.back();
@@ -407,6 +417,7 @@ function Workspace() {
             })}
           </ProfilePager> : undefined}
           onSwitchBlockedChange={infiniteHome ? setProfileSwitchBlocked : undefined}
+          onOpenTopic={openChatTopic} onExitChat={exitChat}
           onCloseSettings={() => setChatSettingsOpen(false)}
           workspace={workspace}
           session={session}

@@ -85,9 +85,10 @@ test('Canonical 目录回退只读取真实 RPC，支持现有查询且隔离未
       if (method === 'config.get') return { value: '1' };
       if (method === 'commands.catalog') {
         if (unavailable) throw new GatewayRefusal(-32601, 'unknown_method');
-        return { categories: [{ name: 'Session', pairs: [['/status', 'status'], ['/version', 'version'], ['/compress', 'compress']] }],
-          canon: { '/status': '/status', '/version': '/version', '/v': '/version', '/compact': '/compress' } };
+        return { categories: [{ name: 'Session', pairs: [['/status', 'status'], ['/version', 'version'], ['/compress', 'compress'], ['/terminal', 'terminal']] }],
+          canon: { '/status': '/status', '/version': '/version', '/v': '/version', '/compact': '/compress', '/terminal': '/terminal' } };
       }
+      if (method === 'session.mutate') return { operation: 'compress', session_id: sessionId, status: 'preview', lines: ['压缩预览'] };
       if (method === 'session.info') return { profile_id: 'work', version: '0.19.0' };
       throw new Error(`意外 RPC ${method}`);
     },
@@ -99,14 +100,15 @@ test('Canonical 目录回退只读取真实 RPC，支持现有查询且隔离未
   const catalog = await connector.query(query);
   assert.equal(catalog.kind, 'commands');
   if (catalog.kind !== 'commands') return;
-  assert.deepEqual(catalog.commands.map(({ name, supported }) => [name, supported]), [['status', true], ['version', true], ['compress', false]]);
-  for (const [command, expected] of [['/v', 'ok'], ['/compress', 'error']] as const) {
+  assert.deepEqual(catalog.commands.map(({ name, supported }) => [name, supported]), [['status', true], ['version', true], ['compress', true], ['terminal', false]]);
+  assert.ok(catalog.commands.find(entry => entry.name === 'compress')?.args_hint);
+  for (const [command, output] of [['/v', 'Hermes 0.19.0'], ['/compact --preview', '压缩预览'], ['/terminal', null]] as const) {
     const command_id = randomUUID();
     await connector.command({ type: 'command', kind: 'native_command', command_id,
       topic_id: topicId, session_id: sessionId, profile_ref: 'work', body: { command } }, () => true);
     const receipt = JSON.parse(spool.command(command_id)!.result!);
-    assert.equal(receipt.status, expected);
-    if (expected === 'ok') assert.deepEqual(receipt.native_result, { output: 'Hermes 0.19.0' });
+    assert.equal(receipt.status, output ? 'ok' : 'error');
+    if (output) assert.deepEqual(receipt.native_result, { output });
   }
   assert.equal(calls.includes('command.dispatch'), false);
   const before = calls.length;
@@ -523,4 +525,26 @@ test('title 上限为清理后的 100 个 Unicode 字符，包含中文和辅助
     assert.equal(JSON.parse(app.spool.command(invalid.command_id)!.result!).status, 'error');
   }
   assert.equal(app.calls.filter(({ method }) => method === 'PATCH').length, 2);
+});
+
+test('接续请求可附带 owner 证实的持久标识，回查回执仍绑定原会话及请求编号', async t => {
+  const seen: JsonObject[] = [];
+  const server = createServer(async (request, response) => {
+    const parts = [];
+    for await (const part of request) parts.push(part);
+    seen.push(JSON.parse(Buffer.concat(parts).toString()));
+    response.setHeader('content-type', 'application/json');
+    response.end(JSON.stringify({ ok: true, output: '等待目标端确认' }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const native = createNativeCommands('http://127.0.0.1:' + (server.address() as AddressInfo).port, 'test-token');
+  const id = randomUUID();
+  await native.execute('default', 'logical', id, '/handoff telegram', undefined, undefined, undefined, 'stored');
+  await native.result('default', 'logical', id);
+  assert.deepEqual(seen, [
+    { kind: 'execute', request_id: id, session_id: 'logical', command: '/handoff telegram', stored_session_id: 'stored', profile_ref: 'default' },
+    { kind: 'result', request_id: id, session_id: 'logical', profile_ref: 'default' },
+  ]);
 });

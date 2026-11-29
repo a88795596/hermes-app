@@ -2,11 +2,14 @@ import asyncio
 import importlib
 import os
 from pathlib import Path
+from contextlib import nullcontext
+from dataclasses import make_dataclass
+from enum import Enum
 import sys
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
 
@@ -125,6 +128,106 @@ class CommandTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ok, expected)
         self.api_key = ""
         self.assertFalse(self.adapter.verify_http_event_request("Bearer ")[0])
+
+    async def test_platform_controls_use_authenticated_event_and_replay_once(self):
+        self.registry.extend(self.command(name) for name in ("platform", "pause", "sethome", "start"))
+        runner = self.adapter.gateway_runner
+        runner._handle_platform_command = AsyncMock(return_value="平台已恢复")
+        runner._handle_pause_command = AsyncMock(return_value="已恢复运行")
+        runner._handle_set_home_command = AsyncMock(return_value="已设置收件箱")
+        request = self.payload("/platform resume telegram")
+        for _ in range(2):
+            self.assertTrue((await self.adapter.dispatch_http_event(request))["ok"])
+        runner._handle_platform_command.assert_awaited_once()
+        self.assertEqual(runner._handle_platform_command.await_args.args[0].content, request["command"])
+        self.assertTrue((await self.adapter.dispatch_http_event(self.payload("/pause off")))["ok"])
+        self.assertEqual(runner._handle_pause_command.await_args.args[0].text, "/pause off")
+        source = make_dataclass("SessionSource", ["platform", "chat_id", "chat_type", "user_id", "user_name", "profile", "message_id",
+                                                   ("chat_name", str, "")])
+        with patch.object(sys.modules["gateway.session"], "SessionSource", source):
+            self.assertTrue((await self.adapter.dispatch_http_event(self.payload("/sethome inbox")))["ok"])
+        self.assertEqual(runner._handle_set_home_command.await_args.args[0].source.chat_id, "inbox")
+        self.denied = "权限不足"
+        self.assertFalse((await self.adapter.dispatch_http_event(self.payload("/start")))["ok"])
+
+    async def test_handoff_delivers_once_to_configured_profile_home_and_waits_for_destination(self):
+        self.registry.append(self.command("handoff", cli_only=True))
+        platform = SimpleNamespace(value="telegram")
+        runner = self.adapter.gateway_runner
+        runner.adapters[self.adapter.platform] = self.adapter
+        runner.config = SimpleNamespace(get_connected_platforms=lambda: [platform], get_home_channel=lambda _: SimpleNamespace(chat_id="chat", thread_id="42"))
+        transport = SimpleNamespace(send=AsyncMock(return_value=SimpleNamespace(success=True)))
+        session = Mock(side_effect=lambda key: {"id": key} if key == "persisted" else None)
+        database = Mock(side_effect=lambda **kwargs: nullcontext(SimpleNamespace(get_session=session)))
+        with patch.dict(sys.modules, {"gateway.delivery": SimpleNamespace(resolve_delivery_transport=lambda *args: transport),
+                                     "hermes_state": SimpleNamespace(SessionDB=database)}):
+            dispatch = self.adapter.dispatch_http_event
+            menu = await dispatch({"kind": "catalog", "profile_ref": "default"})
+            self.assertTrue(next(cmd for cmd in menu["commands"] if cmd["name"] == "handoff")["supported"])
+            request = self.payload("/handoff telegram", stored_session_id="persisted")
+            self.denied = "权限不足"
+            self.assertFalse((await dispatch(request))["ok"])
+            self.denied = None
+            self.assertFalse((await dispatch(self.payload("/handoff telegram", stored_session_id="missing")))["ok"])
+            self.assertFalse((await dispatch(self.payload("/handoff arbitrary-room")))["ok"])
+            self.assertFalse((await dispatch(self.payload("/start", stored_session_id="persisted")))["ok"])
+            self.assertIn("telegram", (await dispatch(self.payload("/handoff")))["output"])
+            for _ in range(2):
+                self.assertIn("等待", (await dispatch(request))["output"])
+        database.assert_called_with(db_path=self.home.resolve() / "state.db", read_only=True)
+        transport.send.assert_awaited_once()
+        destination, room, body, metadata = transport.send.await_args.args
+        self.assertEqual((destination, room, metadata), (platform, "chat", {"thread_id": "42"}))
+        self.assertIn("/resume --cross-room persisted", body)
+
+    async def test_quick_snapshots_are_profile_scoped_and_offline_restore_stays_on_host(self):
+        self.registry.append(self.command("snapshot", cli_only=True))
+        backup = SimpleNamespace(create_quick_snapshot=Mock(return_value="snap1"),
+                                 list_quick_snapshots=Mock(return_value=[{"id": "snap1", "label": "测试"}]),
+                                 prune_quick_snapshots=Mock(return_value=2))
+        with patch.dict(sys.modules, {"hermes_cli.backup": backup}):
+            for command in ("/snapshot create 测试", "/snapshot list", "/snapshot prune 3"):
+                self.assertTrue((await self.adapter.dispatch_http_event(self.payload(command)))["ok"])
+            self.assertFalse((await self.adapter.dispatch_http_event(self.payload("/snapshot restore snap1")))["ok"])
+            self.assertFalse((await self.adapter.dispatch_http_event(self.payload("/snapshot prune -1")))["ok"])
+            self.assertFalse((await self.adapter.dispatch_http_event(self.payload("/snapshot create ../bad")))["ok"])
+            backup.create_quick_snapshot.assert_called_once_with(label="测试", hermes_home=self.home.resolve())
+            backup.list_quick_snapshots.return_value = [{"id": "snap1", "failed_dbs": ["state.db"]}]
+            partial = await self.adapter.dispatch_http_event(self.payload("/snapshot create 部分"))
+            self.assertFalse(partial["ok"])
+            self.assertIn("部分文件", partial["error"])
+        self.assertEqual(backup.list_quick_snapshots.call_count, 3)
+        backup.list_quick_snapshots.assert_called_with(hermes_home=self.home.resolve())
+        backup.prune_quick_snapshots.assert_called_once_with(keep=3, hermes_home=self.home.resolve())
+
+    async def test_shared_gateway_secondary_platform_controls_leave_primary_config_untouched(self):
+        from hermes_mobile_delivery.platform_commands import execute_platform_command
+        calls = []
+
+        class Gateway:
+            async def _handle_set_home_command(self, event):
+                calls.append(self.config)
+                return "已设置"
+
+            async def _handle_platform_command(self, event):
+                raise AssertionError("secondary platform action reached primary adapter recovery")
+
+        runner = Gateway()
+        secondary_config = object()
+        runner.config = object()
+        runner._profile_configs = {"work": secondary_config}
+        mobile = Enum("Platform", {"MOBILE": "hermes_mobile"}).MOBILE
+        adapter = SimpleNamespace(gateway_runner=runner, platform=mobile, _command_profile="work")
+        runner._profile_adapters = {"work": {mobile: adapter}}
+        runner._profile_failed_platforms = {}
+        event = SimpleNamespace(text="/sethome", source=SimpleNamespace(chat_id="selected"))
+        self.assertTrue((await execute_platform_command(adapter, event, "sethome"))["ok"])
+        self.assertEqual(calls, [secondary_config])
+        self.assertIsNot(runner.config, secondary_config)
+        event.text = "/platform list"
+        self.assertTrue((await execute_platform_command(adapter, event, "platform"))["ok"])
+        event.text = "/platform resume telegram"
+        self.assertFalse((await execute_platform_command(adapter, event, "platform"))["ok"])
 
     async def test_catalog_tracks_native_registry_and_profile_home(self):
         data = await self.adapter.dispatch_http_event({"kind": "catalog", "profile_ref": "default"})

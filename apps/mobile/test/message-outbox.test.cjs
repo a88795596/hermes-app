@@ -355,12 +355,13 @@ test("原生命令审批原样提交，断线重试保留请求编号、命令�
   });
   t.after(app.close);
   for (const approval of ["once", "always"]) {
-    const requestId = `approval-${approval}`, command = "/restart";
-    const run = () => app.current.requestNativeCommand("topic", requestId, command, new AbortController().signal, approval);
+    const requestId = `approval-${approval}`, command = approval === "once" ? "/undo" : "/restart";
+    const confirmationId = approval === "once" ? "initial-undo" : undefined;
+    const run = () => app.current.requestNativeCommand("topic", requestId, command, new AbortController().signal, approval, confirmationId);
     await assert.rejects(run(), /审批后连接中断/);
     assert.deepEqual(await run(), { status: "ok", native_result: { output: "原生命令输出" } });
     for (let attempt = 0; attempt < 2; attempt++) expected.push(
-      { path: "/topics/topic/command-requests", method: "POST", body: { request_id: requestId, command, approval } },
+      { path: "/topics/topic/command-requests", method: "POST", body: { request_id: requestId, command, approval, ...(confirmationId && { confirmation_id: confirmationId }) } },
       { path: `/topics/topic/command-requests/${requestId}`, method: undefined, body: undefined },
     );
   }

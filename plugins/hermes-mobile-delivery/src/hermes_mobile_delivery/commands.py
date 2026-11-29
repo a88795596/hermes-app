@@ -13,7 +13,10 @@ from .profile_commands import PROFILE_COMMANDS
 
 FORMATTERS = frozenset({"help", "commands", "version", "profile", "bundles"})
 SESSION_COMMANDS = NATIVE_SESSION_COMMANDS | {"compress", "fast"}
-SUPPORTED = FORMATTERS | SESSION_COMMANDS | PROFILE_COMMANDS | {"restart"}
+PLATFORM_COMMANDS = frozenset({"start", "pause", "platform", "sethome", "handoff"})
+CLIENT_BRIDGES = {"snapshot", "handoff"}
+SUPPORTED = FORMATTERS | SESSION_COMMANDS | PROFILE_COMMANDS | PLATFORM_COMMANDS | {"restart", "snapshot"}
+PLATFORM_HINTS = {"snapshot": "[list | create 名称 | prune 保留数量]", "sethome": "[inbox]", "handoff": "[目标平台]"}
 REPLY_TIMEOUT = 10
 MAX_OUTPUT_BYTES = 128 * 1024
 SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,511}")
@@ -39,14 +42,21 @@ def catalog(fast_supported):
     from hermes_cli.commands import COMMAND_REGISTRY, _is_gateway_available
 
     supported = SUPPORTED if fast_supported else SUPPORTED - {"fast"}
-    return {"commands": [
-        {"name": cmd.name, "description": cmd.description, "category": cmd.category,
-         "aliases": list(cmd.aliases), **({"args_hint": cmd.args_hint} if cmd.args_hint else {}),
-         **({"subcommands": list(cmd.subcommands)} if getattr(cmd, "subcommands", ()) else {}),
-         "supported": cmd.name in supported,
-         **({"unavailable_reason": "当前连接方式暂不支持此原生命令。"} if cmd.name not in supported else {})}
-        for cmd in COMMAND_REGISTRY if _is_gateway_available(cmd)
-    ]}
+    commands = []
+    for cmd in COMMAND_REGISTRY:
+        if not (_is_gateway_available(cmd) or cmd.name in CLIENT_BRIDGES):
+            continue
+        entry = {"name": cmd.name, "description": cmd.description, "category": cmd.category,
+                 "aliases": list(cmd.aliases), "supported": cmd.name in supported}
+        if hint := PLATFORM_HINTS.get(cmd.name) or cmd.args_hint:
+            entry["args_hint"] = hint
+        choices = ["list", "create", "prune"] if cmd.name == "snapshot" else getattr(cmd, "subcommands", ())
+        if choices:
+            entry["subcommands"] = list(choices)
+        if not entry["supported"]:
+            entry["unavailable_reason"] = "当前连接方式暂不支持此原生命令。"
+        commands.append(entry)
+    return {"commands": commands}
 
 
 async def capture_reply(adapter, chat_id, reply_to, text):
@@ -114,7 +124,7 @@ async def dispatch(adapter, payload, configured):
         return failure("命令请求与当前 Hermes 配置档案不匹配。")
     kind = payload.get("kind")
     allowed = {"kind", "profile_ref"} if kind == "catalog" else {
-        "kind", "profile_ref", "request_id", "session_id"} | ({"command", "approval", "model"} if kind == "execute" else set())
+        "kind", "profile_ref", "request_id", "session_id"} | ({"command", "approval", "model", "stored_session_id"} if kind == "execute" else set())
     if kind == "runtime":
         allowed = {"kind", "profile_ref", "session_id"}
     if set(payload) - allowed or kind not in {"catalog", "execute", "result", "runtime"}:
@@ -172,8 +182,11 @@ async def dispatch(adapter, payload, configured):
             return failure("命令、请求编号或会话编号无效。")
         pieces = command.strip().split(maxsplit=1)
         definition = resolve_command(pieces[0][1:])
-        if not definition or not _is_gateway_available(definition) or definition.name not in SUPPORTED:
+        if not definition or definition.name not in SUPPORTED or not (_is_gateway_available(definition) or definition.name in CLIENT_BRIDGES):
             return failure("当前连接方式不支持执行此原生命令。")
+        if "stored_session_id" in payload and (definition.name != "handoff" or not isinstance(payload["stored_session_id"], str)
+                                               or not SESSION_ID.fullmatch(payload["stored_session_id"])):
+            return failure("接续请求的会话编号无效。")
         if definition.name == "fast" and not adapter._fast_requests_supported:
             return failure("当前 Hermes 版本未提供快速模式所需的请求中间件。")
         if "model" in payload and (definition.name != "fast" or not isinstance(model, str) or not model.strip()
@@ -198,6 +211,8 @@ async def dispatch(adapter, payload, configured):
         fingerprint = command if approval is None else json.dumps([command, approval], ensure_ascii=False)
         if model is not None:
             fingerprint = json.dumps([command, approval, model], ensure_ascii=False)
+        if "stored_session_id" in payload:
+            fingerprint = json.dumps([command, approval, {"stored_session_id": payload["stored_session_id"]}], ensure_ascii=False)
         claimed, prior = await asyncio.to_thread(start_command, path, profile, request_id, session_id, fingerprint)
         if not claimed:
             return prior
@@ -227,12 +242,15 @@ async def dispatch(adapter, payload, configured):
     event = MessageEvent(text=command, source=source, message_id=request_id,
         platform_update_id=UUID(request_id).int, internal=False,
         raw_message={"hermes_mobile_approval": approval})
-    if definition.name in SESSION_COMMANDS | PROFILE_COMMANDS:
+    if definition.name in SESSION_COMMANDS | PROFILE_COMMANDS | PLATFORM_COMMANDS | {"snapshot"}:
         async def execute_and_save():
             try:
                 intercepted = await command_hook_result(adapter, event, definition.name)
                 if intercepted is not None:
                     result = intercepted
+                elif definition.name in PLATFORM_COMMANDS or definition.name == "snapshot":
+                    from .platform_commands import execute_platform_command
+                    result = await execute_platform_command(adapter, event, definition.name, payload.get("stored_session_id"))
                 elif definition.name == "fast":
                     from .fast_commands import execute_fast_command
                     result = await execute_fast_command(adapter, event, path, model)

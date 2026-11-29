@@ -64,7 +64,7 @@ function loadControls() {
   const jsx = (type, props) => ({ type, props });
   new Function("exports", "require", compile("../src/ui/theme.tsx"))(exports, (name) => {
     if (name === "react/jsx-runtime") return { jsx, jsxs: jsx };
-    if (name === "react") return { useState: (value) => [value, () => {}] };
+    if (name === "react") return { useState: (value) => [value, () => {}], useSyncExternalStore: (_, get) => get() };
     if (name === "react-native") return { Platform: { select: (values) => values.ios }, Pressable: "Pressable", StyleSheet: { create: (styles) => styles }, useColorScheme: () => "light" };
     if (name === "./haptics") return { haptic: (kind) => calls.push(kind) };
     if (name === "expo-symbols" || name === "./text") return {};
@@ -72,6 +72,15 @@ function loadControls() {
   });
   return { ...exports, calls };
 }
+
+test("外观命令在缺少原生 Appearance 的设备也能切换整套主题", () => {
+  const { useTheme, setAppSkin } = loadControls();
+  assert.equal(useTheme().dark, false);
+  setAppSkin("dark");
+  assert.equal(useTheme().dark, true);
+  setAppSkin("system");
+  assert.equal(useTheme().dark, false);
+});
 
 test("公共按钮按场景反馈，禁用按钮静默且不执行操作，显式关闭保留操作", () => {
   const { Action, CloseButton, calls } = loadControls();

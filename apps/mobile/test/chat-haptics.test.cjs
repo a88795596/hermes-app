@@ -49,6 +49,9 @@ function mount(file, name, props, speech, reduceMotion = true) {
         useTheme: () => ({ colors: {}, styles: {} }), Action: "Action", Card: "Card", CloseButton: "CloseButton",
         EmptyState: "EmptyState", Field: "Field", Icon: "Icon", Notice: "Notice",
       };
+      case "./client-commands": return require("../src/chat/client-commands.ts");
+      case "./client-actions": return { ClientCommandPanel: "ClientCommandPanel", BatteryLabel: "BatteryLabel", deviceCommandAvailable: () => true };
+      case "./nous-login": return { NousLogin: "NousLogin" };
       case "./composer-menu": return {
         reasoningLabels: { none: "关闭", low: "低", high: "高", xhigh: "很高" },
         AttachmentMenu: "AttachmentMenu", ComposerMenu: "ComposerMenu", ReasoningMenu: "ReasoningMenu",
@@ -335,7 +338,7 @@ test("菜单与直接输入 stop 复用原生 interrupt，并显示停止结果"
   assert.ok(find(idle.render(), (node) => node.props.children === "当前没有正在生成的回复。"));
 });
 
-test("无参数技能、模型与思考命令保留选择器，带参数原样交给中间层", async () => {
+test("技能和思考命令按参数进入原生处理，模型命令由选择器统一处理", async () => {
   for (const [command, type] of [["/skills", "ComposerMenu"], ["/model", "ModelPicker"], ["/reasoning", "ReasoningMenu"]]) {
     const screen = conversation(async () => assert.fail("命令不能进入消息队列"), command);
     findSend(screen.render()).props.onPress();
@@ -345,11 +348,58 @@ test("无参数技能、模型与思考命令保留选择器，带参数原样�
     if (command === "/skills") assert.equal(picker.props.kind, "skills");
     assert.equal(find(screen.render(), (node) => node.type === "NativeCommandSheet"), undefined);
   }
-  for (const command of ["/skills search text", "/model model-name --provider provider --global", "/reasoning high --global", "/reasoning show"] ) {
+  for (const command of ["/skills search text", "/reasoning high --global", "/reasoning show"]) {
     const screen = conversation(async () => assert.fail("命令不能进入消息队列"), command);
     findSend(screen.render()).props.onPress();
     await flush();
     assert.equal(find(screen.render(), (node) => node.type === "NativeCommandSheet").props.command, command);
+  }
+  const command = "/model Model-Name --provider Provider --global";
+  const model = conversation(async () => assert.fail("模型命令不能进入消息队列"), command);
+  findSend(model.render()).props.onPress();
+  await flush();
+  assert.equal(find(model.render(), (node) => node.type === "ModelPicker").props.command, command);
+  const native = conversation(async () => assert.fail("命令不能进入消息队列"), "/reasoning", {
+    workspace: { reasoning_supported: false },
+  });
+  findSend(native.render()).props.onPress();
+  await flush();
+  assert.equal(find(native.render(), (node) => node.type === "NativeCommandSheet").props.command, "/reasoning");
+});
+
+test("带参数的模型命令按目录解析服务商，保留风险确认，不执行歧义或未支持的写法", async () => {
+  for (const [command, target, error] of [
+    ["/model Example --global --provider other", { model: "Example", provider: "other", global: true }],
+    ["/model Example --session", { model: "Example", provider: "current", global: false }],
+    ["/model Ambiguous", undefined, /多个服务商/],
+    ["/model Missing", undefined, /目录/],
+    ["/model Example --provider bad", undefined, /目录/],
+    ["/model Example --once", undefined, /用法/],
+    ["/model Example --global --session", undefined, /用法/],
+  ]) {
+    const calls = [];
+    const screen = mount("model-picker", "ModelPicker", { command, enabled: true, onClose() {},
+      onSelected() {}, onRequest: async (_id, selection) => {
+        if (!selection) return { status: "ok", model_result: { type: "catalog", catalog: { provider: "current", model: "Start",
+          providers: [{ id: "current", models: ["Example"] }, { id: "other", models: ["Example", "Ambiguous"] }, { id: "third", models: ["Ambiguous"] }] } } };
+        calls.push(selection);
+        return { status: "ok", model_result: selection.confirm
+          ? { type: "selected", selection, global: selection.global }
+          : { type: "confirmation", confirm: "risk", message: "请确认费用" } };
+      },
+    });
+    screen.render();
+    screen.effects.forEach((effect) => effect());
+    await flush();
+    if (error) {
+      assert.deepEqual(calls, []);
+      assert.match(find(screen.render(), (node) => node.type === "Notice").props.children, error);
+    } else {
+      assert.deepEqual(calls, [target]);
+      find(screen.render(), (node) => node.props.title === "确认切换").props.onPress();
+      await flush();
+      assert.deepEqual(calls.at(-1), { ...target, confirm: "risk" });
+    }
   }
 });
 
@@ -435,23 +485,27 @@ test("原生命令明确拒绝或结果未知时不自动创建新请求", async
 });
 
 test("只按 Hermes 原生确认显示允许选项，确认与重查保留各自的请求编号", async () => {
-  for (const [approval, title] of [["once", "仅本次"], ["always", "始终允许"]]) {
-    const calls = [];
+  for (const [approval, title, onceOnly] of [["once", "仅本次", false], ["always", "始终允许", false], ["once", "仅本次", true]]) {
+    const calls = [], restored = [];
     const screen = mount("native-command", "NativeCommandSheet", {
       command: "/undo 2", requestId: "initial-request", onClose() {},
+      onPrefill: (text) => restored.push(text),
       onRequest: async (...args) => {
         calls.push(args);
-        if (calls.length === 1) return { status: "ok", native_result: { confirmation: "undo", output: "Hermes 原生确认提示" } };
+        if (calls.length === 1) return { status: "ok", native_result: { confirmation: "undo", output: "Hermes 原生确认提示",
+          ...(onceOnly && { confirmation_once_only: true }) } };
         if (calls.length === 2) throw new Error("连接中断");
-        return { status: "ok", native_result: { output: "已撤回两轮。" } };
+        return { status: "ok", native_result: { output: "已撤回两轮。", prefill: "撤回的原文" } };
       },
     });
     screen.render();
     screen.effects.forEach((effect) => effect());
     await flush();
     assert.equal(calls.length, 1, "显示原生确认不能自行批准执行");
+    assert.deepEqual(restored, []);
     assert.equal(find(screen.render(), (node) => node.type === "AnswerMarkdown").props.text, "Hermes 原生确认提示");
     assert.ok(find(screen.render(), (node) => node.props.title === "取消"));
+    if (onceOnly) assert.equal(find(screen.render(), (node) => node.props.title === "始终允许"), undefined);
     const approve = find(screen.render(), (node) => node.props.title === title);
     assert.ok(approve);
     approve.props.onPress();
@@ -470,7 +524,9 @@ test("只按 Hermes 原生确认显示允许选项，确认与重查保留各自
     assert.deepEqual(calls.map(([id, command, _signal, choice]) => [id, command, choice]), [
       ["initial-request", "/undo 2", undefined], ["request-1", "/undo 2", approval], ["request-1", "/undo 2", approval],
     ]);
+    assert.deepEqual(calls.map((args) => args[4]), [undefined, onceOnly ? "initial-request" : undefined, onceOnly ? "initial-request" : undefined]);
     assert.equal(find(screen.render(), (node) => node.type === "AnswerMarkdown").props.text, "已撤回两轮。");
+    assert.deepEqual(restored, ["撤回的原文"]);
   }
 });
 
@@ -506,8 +562,8 @@ test("会话将原生命令确认选择传入工作区请求", async () => {
   findSend(screen.render()).props.onPress();
   await flush();
   const signal = new AbortController().signal;
-  await find(screen.render(), (node) => node.type === "NativeCommandSheet").props.onRequest("approved-id", "/new", signal, "once");
-  assert.deepEqual(calls, [["topic", "approved-id", "/new", signal, "once"]]);
+  await find(screen.render(), (node) => node.type === "NativeCommandSheet").props.onRequest("approved-id", "/new", signal, "once", "initial-id");
+  assert.deepEqual(calls, [["topic", "approved-id", "/new", signal, "once", "initial-id"]]);
 });
 
 test("语音按钮独立位于输入框外侧右边，点击开始与停止都不发送消息", async () => {
@@ -1017,4 +1073,46 @@ test("思考强度请求超时后只允许查询同一档位的请求", async ()
   row("高").onPress();
   await flush();
   assert.deepEqual(requests, [{ id: "request-1", effort: "high" }, { id: "request-1", effort: "high" }]);
+});
+
+test("打开新分支时把回填文本交给子话题，原话题草稿保持原样", async () => {
+  const opened = [];
+  const screen = mount("native-command", "NativeCommandSheet", {
+    command: "/rewind fork 2", requestId: "fork", onClose() {},
+    onPrefill: () => assert.fail("不能覆盖原草稿"), onOpenTopic: (...args) => opened.push(args),
+    onRequest: async () => ({ status: "ok", native_result: { output: "已创建分支",
+      branch: { topic_id: "child", session_id: "hermes-child", title: "分支", prefill: "旧消息" } } }),
+  });
+  screen.render(); screen.effects.forEach((effect) => effect()); await flush();
+  find(screen.render(), (node) => node.props.title === "打开分支").props.onPress();
+  assert.deepEqual(opened, [["child", "旧消息"]]);
+});
+
+test("客户端恢复命令只切换当前配置档案已绑定的话题，清屏确认后创建全新话题", async () => {
+  const topics = [
+    { topic_id: "other", profile_id: "another", title: "工作", status: "ready" },
+    { topic_id: "ours", profile_id: "work", title: "工作", status: "ready" },
+  ];
+  const calls = [];
+  const props = { topic: { profile_id: "work", status: "ready" }, workspace: { topics,
+    prepareTopic: async (...args) => calls.push(["prepare", ...args]) }, onOpenTopic: (...args) => calls.push(["open", ...args]) };
+  const screen = conversation(async () => assert.fail("不能作为消息发送"), "/resume 工作", props);
+  findSend(screen.render()).props.onPress(); await flush();
+  assert.deepEqual(calls, [["open", "ours"]]);
+  const clear = conversation(async () => assert.fail("不能作为消息发送"), "/clear", props);
+  findSend(clear.render()).props.onPress(); await flush();
+  assert.equal(calls.length, 1);
+  clear.alerts[0].buttons.find((button) => button.text === "新建").onPress(); await flush();
+  assert.deepEqual(calls.slice(1), [["prepare", "request-1", "work"], ["open", "request-1"]]);
+});
+
+test("Nous 登录命令依据当前连接能力打开对应 profile 的登录页", async () => {
+  for (const supported of [true, false]) {
+    const screen = conversation(async () => assert.fail("不能作为消息发送"), "/login", {
+      topic: { status: "ready", profile_id: "work" }, workspace: { nous_login_supported: supported },
+    });
+    findSend(screen.render()).props.onPress(); await flush();
+    assert.equal(find(screen.render(), (node) => node.type === "NousLogin")?.props.profileId, supported ? "work" : undefined);
+    if (!supported) assert.match(find(screen.render(), (node) => node.type === "Notice").props.children, /未提供/);
+  }
 });

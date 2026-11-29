@@ -66,12 +66,35 @@ async function requireIdle(db: PoolClient, topicId: string, message: string) {
   if (rowCount) throw new ApiError(409, "TOPIC_BUSY", message);
 }
 
-async function requireNoPendingContextCommand(db: PoolClient, topicId: string) {
+// A bare /moa only prints usage. With a prompt, Hermes sets the model for its
+// next turn before returning that prompt to the client for durable submission.
+export function isMoaTurn(command: string) {
+  return /^\/moa[ \t]/iu.test(command) && /[^ \t]/u.test(command.slice(4));
+}
+
+async function requireNoPendingMoa(db: PoolClient, topicId: string, allowRecovery = false) {
+  const { rows } = await db.query<{ status: string | null }>(`SELECT result->>'status' AS status
+    FROM commands WHERE topic_id = $1 AND receipt ? 'moa_turn'
+    AND (result IS NULL OR (NOT $2::boolean AND result->>'status' = 'unknown'))
+    LIMIT 1`, [topicId, allowRecovery]);
+  if (rows.length) throw new ApiError(409, "NATIVE_COMMAND_PENDING", rows[0].status === "unknown"
+    ? "Hermes 尚未确认 /moa 的一次性模型设置。请核对话题后重新发送 /moa 和要执行的提示词。"
+    : "正在为 /moa 提交提示词，请稍后再操作。");
+}
+
+// Use the same expression in PostgreSQL and the request/receipt checks so a
+// disconnected session mutation holds its topic until the owner confirms it.
+export const contextCommand = new RegExp(
+  "^/(compress|compact|undo|retry|new|reset|branch|fork)([ \t]|$)|^/rewind[ \t]+(#[1-9][0-9]*|fork)[ \t]+", "i",
+);
+
+async function requireNoPendingContextCommand(db: PoolClient, topicId: string, recoverMoa = false) {
   const pending = await db.query(`SELECT 1 FROM commands WHERE topic_id = $1
     AND payload->>'kind' = 'native_command'
-    AND (payload->'body'->>'command') ~* '^/(compress|compact|undo|new|reset)([[:space:]]|$)'
-    AND (result IS NULL OR result->>'status' = 'unknown') LIMIT 1`, [topicId]);
+    AND (payload->'body'->>'command') ~* $2
+    AND (result IS NULL OR result->>'status' = 'unknown') LIMIT 1`, [topicId, contextCommand.source]);
   if (pending.rowCount) throw new ApiError(409, "NATIVE_COMMAND_PENDING", "Hermes 仍在处理上下文命令，请查看原请求的执行结果，确认后再继续。");
+  await requireNoPendingMoa(db, topicId, recoverMoa);
 }
 
 async function requireSettledCommands(db: PoolClient, topicId: string, reset: boolean) {
@@ -84,9 +107,10 @@ async function requireSettledCommands(db: PoolClient, topicId: string, reset: bo
 }
 
 export async function submit(db: PoolClient, refs: Set<string>, topicId: string, submissionId: string, text: string,
-  attachments: ValidatedUpload[], attachmentsSupported: boolean) {
+  attachments: ValidatedUpload[], attachmentsSupported: boolean, nativePromptDisplay?: string) {
   const row = await topicRow(db, topicId, refs);
   const body = { submission_id: submissionId, text,
+    ...(nativePromptDisplay === undefined ? {} : { display: nativePromptDisplay }),
     ...(attachments.length && { attachments: attachments.map(({ reference }) => reference) }) };
   const saved = await prior<Message>(db, submissionId, "submit", topicId, body);
   if (saved) return saved;
@@ -95,21 +119,22 @@ export async function submit(db: PoolClient, refs: Set<string>, topicId: string,
   if (attachments.length && !attachmentsSupported) {
     throw new ApiError(409, "ATTACHMENTS_UNAVAILABLE", "更新 Hermes 连接器后可发送附件。");
   }
+  const displayed = nativePromptDisplay ?? text;
   if (row.auto_title && row.title === DEFAULT_TOPIC_TITLE) {
     await db.query(`UPDATE topics SET title = $2 WHERE id = $1 AND NOT EXISTS
-      (SELECT 1 FROM submissions WHERE topic_id = $1)`, [topicId, topicTitlePreview(text.trim() || attachments[0]?.reference.name || "")]);
+      (SELECT 1 FROM submissions WHERE topic_id = $1)`, [topicId, topicTitlePreview(displayed.trim() || attachments[0]?.reference.name || "")]);
   }
   const files = [];
   for (const attachment of attachments) {
     files.push(await storeAttachment(db, randomUUID(), row.profile_ref, attachment));
   }
-  const message: Message = { message_id: randomUUID(), role: "user", text, status: "accepted", submission_id: submissionId,
+  const message: Message = { message_id: randomUUID(), role: "user", text: displayed, status: "accepted", submission_id: submissionId,
     ...(files.length && { attachments: files }) };
   await db.query("INSERT INTO messages (id, topic_id, data) VALUES ($1, $2, $3)", [message.message_id, topicId, message]);
   await db.query("INSERT INTO submissions (id, topic_id, message_id, data) VALUES ($1, $2, $3, $4)",
     [submissionId, topicId, message.message_id, { status: "accepted" }]);
   await enqueue(db, { type: "command", command_id: submissionId, topic_id: topicId, profile_ref: row.profile_ref,
-    session_id: sessionId, kind: "submit", body: { ...body, steer_if_running: true } }, message);
+    session_id: sessionId, kind: "submit", body: nativePromptDisplay === undefined ? { ...body, steer_if_running: true } : body }, message);
   await touchTopic(db, topicId);
   return message;
 }
@@ -121,6 +146,7 @@ export async function interrupt(db: PoolClient, refs: Set<string>, topicId: stri
   const saved = await prior<typeof receipt>(db, requestId, "interrupt", topicId, body);
   if (saved) return saved;
   const sessionId = requireReady(row);
+  await requireNoPendingMoa(db, topicId);
   const { rowCount } = await db.query(
     "SELECT id FROM submissions WHERE id = $1 AND topic_id = $2 AND data->>'status' = 'streaming'", [submissionId, topicId],
   );
@@ -167,21 +193,22 @@ export async function requestReasoning(db: PoolClient, refs: Set<string>, topicI
 }
 
 export async function requestNativeCommand(db: PoolClient, refs: Set<string>, topicId: string, requestId: string,
-  command: string, connection: "ready" | "offline" | "legacy", approval?: "once" | "always") {
+  command: string, connection: "ready" | "offline" | "legacy", approval?: "once" | "always", confirmationId?: string) {
   const row = await topicRow(db, topicId, refs);
-  const body = { command, ...(approval === undefined ? {} : { approval }) };
+  const body = { command, ...(approval === undefined ? {} : { approval }), ...(confirmationId && { confirmation_id: confirmationId }) };
   const receipt = { status: "pending" as const };
   const saved = await prior<typeof receipt>(db, requestId, "native_command", topicId, body);
-  if (saved) return saved;
+  if (saved) return { status: saved.status };
   const session_id = requireReady(row);
   if (connection === "offline") throw new ApiError(503, "CONNECTOR_OFFLINE", "请连接 Hermes 后重试。");
   if (connection === "legacy") throw new ApiError(503, "NATIVE_COMMANDS_UNAVAILABLE", "请更新 Hermes 连接器以使用原生命令。");
-  await requireNoPendingContextCommand(db, topicId);
-  if (/^\/(?:compress|compact|undo|new|reset)(?:[ \t]|$)/iu.test(command)) {
+  const moa = isMoaTurn(command);
+  await requireNoPendingContextCommand(db, topicId, moa);
+  if (moa || contextCommand.test(command)) {
     await requireSettledCommands(db, topicId, /^\/(?:new|reset)(?:[ \t]|$)/iu.test(command));
   }
   await enqueue(db, { type: "command", command_id: requestId, topic_id: row.id, profile_ref: row.profile_ref,
-    session_id, kind: "native_command", body }, receipt);
+    session_id, kind: "native_command", body }, moa ? { ...receipt, moa_turn: true } : receipt);
   return receipt;
 }
 

@@ -98,7 +98,12 @@ export async function nativeCommandRequest(store: Store, refs: Set<string>, topi
   const row = await requestRow(store, refs, topicId, requestId);
   if (!row || row.payload.kind !== "native_command") missing("原生命令请求");
   if (!row.result) return { status: "pending" };
-  if (row.result.status === "ok" && row.result.native_result) return { status: "ok", native_result: row.result.native_result };
+  if (row.result.status === "ok" && row.result.native_result) {
+    const { queue_replacement, branch, ...native } = row.result.native_result;
+    if (!branch) return { status: "ok", native_result: native };
+    const { history, ...destination } = branch;
+    return { status: "ok", native_result: { ...native, branch: destination } };
+  }
   return { status: row.result.status === "error" ? "error" : "unknown",
     error: row.result.error ?? "Hermes 无法确认命令的执行结果。" };
 }
@@ -107,9 +112,11 @@ export function detail(store: Store, id: string, refs: Set<string>) {
   return store.transaction(async (db) => {
     const row = await topicRow(db, id, refs);
     // shortcut: 个人话题返回完整历史。需要支持长期会话时，改用游标分页。
-    const messages = await db.query<{ data: Message & { reply_progress_at?: number } }>("SELECT data FROM messages WHERE topic_id = $1 ORDER BY position", [id]);
+    const messages = await db.query<{ created_at: Date | null; data: Message & { reply_progress_at?: number } }>(
+      "SELECT created_at, data FROM messages WHERE topic_id = $1 ORDER BY position", [id]);
     const controls = await db.query<{ data: Control }>("SELECT data FROM controls WHERE topic_id = $1 ORDER BY position", [id]);
-    return { topic: topicData(row), messages: messages.rows.map(({ data: { reply_progress_at, ...message } }) => message),
+    return { topic: topicData(row), messages: messages.rows.map(({ created_at, data: { reply_progress_at, ...message } }) =>
+      ({ ...message, ...(created_at && { created_at: created_at.toISOString() }) })),
       controls: controls.rows.map(({ data }) => data) };
   });
 }

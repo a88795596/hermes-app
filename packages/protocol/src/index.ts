@@ -84,6 +84,7 @@ export interface ReplyStatus {
 
 export interface Message {
   message_id: string;
+  created_at?: string;
   role: "user" | "assistant";
   text: string;
   attachments?: Attachment[];
@@ -203,11 +204,40 @@ export interface NativeCommand {
 
 export interface NativeCommandResult {
   output: string;
+  queue_replacement?: { previous_submission_id: string; admission_id: string; submission_id: string; text: string };
+  branch?: { topic_id: string; session_id: string; title: string; prefill?: string; history?: { role: "user" | "assistant"; text: string }[] };
   title?: string;
   session_id?: string;
   rewound_turns?: number;
   reset?: true;
   confirmation?: string;
+  confirmation_once_only?: true;
+  prefill?: string;
+}
+
+export const MAX_NATIVE_PROMPT_BYTES = 64 * 1024;
+
+/** Text the user explicitly requested to submit, shared with the receipt validator. */
+export function nativePromptArgument(command: string): string | undefined {
+  const input = /^\/(queue|q|steer|s|rewind)[ \t]+(.+)$/iu.exec(command);
+  if (!input) return;
+  let argument = input[2].trim();
+  switch (input[1].toLowerCase()) {
+    case "rewind": {
+      const edit = /^#[1-9][0-9]*[ \t]+(.+)$/u.exec(argument);
+      return edit?.[1].trim() || undefined;
+    }
+    case "queue":
+    case "q":
+      if (/^add[ \t]+/iu.test(argument)) argument = argument.replace(/^add[ \t]+/iu, "").trim();
+      else if (/^(?:list|add|rm|clear|move|edit|steer)(?:\s|$)/iu.test(argument)) return;
+  }
+  return argument || undefined;
+}
+
+/** Commands whose successful receipt may enqueue a follow-up user turn. */
+export function isNativePromptCommand(command: string): boolean {
+  return /^\/(?:goal|plan|learn|init|moa|blueprint|bp|retry)(?:[ \t]|$)/iu.test(command) || nativePromptArgument(command) !== undefined;
 }
 
 export type NativeCommandRequest =
@@ -263,13 +293,13 @@ interface CommandEnvelope {
 
 export type Command = CommandEnvelope & (
   | { kind: "create"; body: { request_id: string } }
-  | { kind: "submit"; body: { submission_id: string; text: string; attachments?: AttachmentReference[]; steer_if_running?: true } }
+  | { kind: "submit"; body: { submission_id: string; text: string; display?: string; attachments?: AttachmentReference[]; steer_if_running?: true } }
   | { kind: "interrupt"; body: { submission_id: string } }
   | { kind: "respond"; body: { control_id: string; response_id: string; answer: string } }
   | { kind: "model_options"; body: Record<string, never> }
   | { kind: "select_model"; body: ModelSelectionRequest }
   | { kind: "select_reasoning"; body: { effort: ReasoningEffort | null } }
-  | { kind: "native_command"; body: { command: string; approval?: "once" | "always" } }
+  | { kind: "native_command"; body: { command: string; approval?: "once" | "always"; confirmation_id?: string } }
   | { kind: "watch"; body: Record<string, never> }
 );
 
@@ -284,6 +314,8 @@ export interface CommandResult {
   control_status?: Control["status"];
   model_result?: ModelResult;
   native_result?: NativeCommandResult;
+  /** Internal continuation, queued together with the slash command receipt. */
+  native_prompt?: { text: string; display: string };
   /** 兼容升级前连接器队列中的标题回执。 */
   title?: string;
 }
@@ -308,6 +340,7 @@ export type ConnectorFrame = CommandResult | ConnectorEvent | DeliveryFrame | To
 export type BridgeFrame = Command | { type: "ack"; id: string } | TopicQuery | ManagementRequest;
 
 export const managementOperations = {
+  "nous.start": "write", "nous.poll": "read", "nous.cancel": "write",
   "cron.list": "read", "cron.runs": "read", "cron.create": "write", "cron.edit": "write",
   "cron.pause": "write", "cron.resume": "write", "cron.trigger": "write", "cron.remove": "write",
   "model.list": "read", "model.options": "read", "model.set": "write",
