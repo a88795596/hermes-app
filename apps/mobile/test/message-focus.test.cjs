@@ -50,6 +50,7 @@ function mount(props) {
       };
       case "./composer-menu": return { reasoningLabels: {} };
       case "./answer-markdown": return { AnswerMarkdown: "AnswerMarkdown" };
+      case "./approval-content": return { ApprovalContent: "ApprovalContent" };
       case "./assistant-stream-border": return { AssistantStreamBorder: "AssistantStreamBorder" };
       case "./message-attachments": return { MessageAttachments: "MessageAttachments" };
       case "./attachments": return {};
@@ -94,6 +95,30 @@ function props(overrides = {}) {
       profiles: [], pending: [], detail: { messages: [] }, enqueue: async () => {} },
     onDraftChange() {}, onAttachmentsChange() {}, ...overrides };
 }
+
+test("审批按首次出现的位置与消息交错，追加提问、刷新和状态变化都不移动卡片", () => {
+  const input = props();
+  const detail = input.workspace.detail;
+  const ask = (id) => ({ ...reply(id), role: "user", submission_id: id });
+  const control = (control_id, extra = {}) => ({ control_id, kind: "approval", prompt: "请求", choices: ["deny"], status: "pending", ...extra });
+  detail.messages = [ask("q1"), { ...reply("a1"), submission_id: "q1" }];
+  const first = control("first", { after_message_id: "q1" });
+  detail.controls = [first, control("legacy", { submission_id: "q1" }), control("during", { after_message_id: "a1" }),
+    control("before", { after_message_id: null }), control("undated")];
+  const keys = (node) => Array.isArray(node) ? node.flatMap(keys) : !node?.props ? [] :
+    [...(node.key ? [node.key] : []), ...keys(node.props.children)];
+  const order = () => keys(transcript(mount(input).render()).props.children);
+  const initial = ["control-undated", "control-before", "q1", "control-first", "control-legacy", "a1", "control-during"];
+  assert.deepEqual(order(), initial);
+  detail.messages.push(ask("q2"), reply("a2"));
+  input.workspace.pending.push({ topic_id: "topic", submission_id: "outbox", created_at: 1, text: "下一问" });
+  for (const status of ["pending", "responding", "unknown", "closed"]) {
+    first.status = status;
+    assert.deepEqual(order(), [...initial, "q2", "a2", "outbox"]);
+  }
+  detail.messages[1].text = "";
+  assert.ok(order().includes("control-during"), "隐藏的空回复仍然保留其后的审批");
+});
 
 test("通知目标异步加载后定位，后续布局变化不跳到底部", () => {
   const input = props({ targetMessageId: "reply" });

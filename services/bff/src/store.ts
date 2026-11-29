@@ -131,6 +131,31 @@ export function openStore(connectionString: string) {
           payload jsonb NOT NULL,
           PRIMARY KEY (kind, id)
         );
+        -- 旧投影可能先关闭请求、后收到带提交 ID 的回放。仅采用同话题内无歧义的关联。
+        WITH anchors AS (
+          SELECT c.id, min(s.message_id::text) AS message_id
+          FROM controls c JOIN connector_ingest e ON e.kind = 'event' AND e.payload->>'type' = 'control'
+            AND e.payload->>'topic_id' = c.topic_id::text AND e.payload->>'control_id' = c.id::text
+          JOIN submissions s ON s.topic_id = c.topic_id AND s.id::text = e.payload->>'submission_id'
+          WHERE NOT (c.data ?| ARRAY['submission_id', 'after_message_id'])
+          GROUP BY c.id HAVING count(DISTINCT s.id) = 1
+        )
+        UPDATE controls c SET data = c.data || jsonb_build_object('after_message_id', a.message_id)
+        FROM anchors a WHERE c.id = a.id;
+        -- 仅剩答复记录时，用首次答复之前最近的提问还原大致位置，不改写请求归属。
+        WITH first_answers AS (
+          SELECT c.id, c.topic_id, min(r.position) AS position
+          FROM controls c JOIN commands r ON r.topic_id = c.topic_id AND r.payload->>'kind' = 'respond'
+            AND r.payload->'body'->>'control_id' = c.id::text
+          WHERE NOT (c.data ?| ARRAY['submission_id', 'after_message_id'])
+          GROUP BY c.id, c.topic_id
+        )
+        UPDATE controls c SET data = c.data || jsonb_build_object('after_message_id', prior.message_id)
+        FROM first_answers a CROSS JOIN LATERAL (
+          SELECT s.message_id FROM commands q JOIN submissions s ON s.id = q.id AND s.topic_id = q.topic_id
+          WHERE q.topic_id = a.topic_id AND q.position < a.position AND q.payload->>'kind' = 'submit'
+          ORDER BY q.position DESC LIMIT 1
+        ) prior WHERE c.id = a.id;
       `);
     },
     async transaction<T>(run: (client: PoolClient) => Promise<T>): Promise<T> {

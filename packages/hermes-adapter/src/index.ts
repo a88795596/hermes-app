@@ -152,6 +152,7 @@ export interface CanonicalPrompt {
   promptId: string;
   executionGeneration: string;
   prompt: string;
+  approval?: { command: string; description: string; edit?: true };
   choices: string[];
   multiSelect: boolean;
 }
@@ -167,6 +168,7 @@ function parsePrompt(payload: CanonicalRecord): CanonicalPrompt {
     promptId: id(payload.prompt_id, "prompt_id"),
     executionGeneration: integer(payload.execution_generation, "execution_generation"),
     prompt: kind === "approval" ? [command, description].filter(Boolean).join("\n") : id(payload.question, "问题"),
+    ...(command === undefined ? {} : { approval: { command, description, ...(payload.edit != null && { edit: true as const }) } }),
     // 审批文件编辑前需查看差异，此纯文本客户端仅提供拒绝选项。
     choices: kind === "approval" && payload.edit != null ? choices.filter((choice) => choice === "deny") : choices,
     multiSelect: payload.multi_select == null ? false : boolean(payload.multi_select, "multi_select"),

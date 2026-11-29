@@ -35,7 +35,7 @@ function httpId(...identity: unknown[]): string {
 type Prompt = {
   id: string;
   generation?: number;
-  control: Pick<Control, 'control_id' | 'kind' | 'prompt' | 'choices' | 'multi_select'>;
+  control: Pick<Control, 'control_id' | 'kind' | 'prompt' | 'approval' | 'choices' | 'multi_select'>;
 };
 
 type RunState = { text: string; prompts: Prompt[] };
@@ -51,16 +51,20 @@ function pendingPrompts(id: string, run: JsonObject): Prompt[] {
     const requestId = string(canonical ? item.prompt_id : item.request_id);
     const generation = integer(item.execution_generation);
     if ((kind !== 'approval' && kind !== 'clarify') || !requestId || (canonical && generation === undefined)) return [];
-    const prompt = kind === 'clarify' ? string(item.question) ?? '' : [string(item.description), string(item.command)].filter(Boolean).join('\n');
+    const command = string(item.command) ?? '';
+    const description = string(item.description) ?? '';
+    const prompt = kind === 'clarify' ? string(item.question) ?? '' : [description, command].filter(Boolean).join('\n');
     const display = boundedText(prompt, 64 * 1024);
     if (!display.trim() || !Array.isArray(item.choices)) return [];
     // shortcut: 审批详情不完整时仅可拒绝，等能查看完整请求后再开放其他选项。
-    const denyOnly = kind === 'approval' && (Object.hasOwn(item, 'edit') || display !== prompt);
+    const edit = Object.hasOwn(item, 'edit');
+    const denyOnly = kind === 'approval' && (edit || display !== prompt);
     const maxChoice = kind === 'clarify' ? MAX_CLARIFY_CHOICE_BYTES : 1024;
     const choices = [...new Set(item.choices.filter((choice) => text(choice, maxChoice) && (!denyOnly || choice === 'deny')))].slice(0, 30);
     if (kind === 'approval' && !choices.length) return [];
     return [{ id: requestId, generation, control: {
       control_id: httpId(id, 'control', kind, requestId, generation), kind,
+      ...(kind === 'approval' && display === prompt ? { approval: { command, description, ...(edit && { edit: true as const }) } } : {}),
       prompt: display, choices, ...(kind === 'clarify' && item.multi_select === true ? { multi_select: true } : {}),
     } }];
   });

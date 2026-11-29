@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Command } from '@hermes-mobile/protocol';
+import { normalizeCanonicalEvent } from '@hermes-mobile/hermes-adapter';
 import { CanonicalConnector } from '../src/connector.js';
 import { Gateway, type JsonObject } from '../src/gateway.js';
 import { createHttpConnector } from '../src/http-mode.js';
@@ -22,6 +23,10 @@ async function harness(t: TestContext, replyStatus = 'resolved', runEvents?: Jso
   const sessionId = 'mobile_test';
   const runId = 'run_' + '1'.repeat(32);
   let pending = !runEvents;
+  let pendingControls: JsonObject[] = [{
+    kind: 'clarify', prompt_id: 'ask', execution_generation: 3, question: '要使用哪些环境？',
+    choices: ['预发布环境', '生产环境'], multi_select: true,
+  }];
   let sessionAvailable = true;
   let modelWriteStatus = 200;
   let modelWarning = false;
@@ -73,10 +78,7 @@ async function harness(t: TestContext, replyStatus = 'resolved', runEvents?: Jso
       res.end(runEvents.map((event, seq) => `data: ${JSON.stringify({ ...event, run_id: runId, seq })}\n\n`).join(''));
     } else if (path === `/v1/runs/${runId}`) {
       res.end(JSON.stringify({ run_id: runId, status: pending ? 'running' : 'completed', output: received?.output ?? '已完成',
-        pending_controls: pending ? [{
-          kind: 'clarify', prompt_id: 'ask', execution_generation: 3, question: '要使用哪些环境？',
-          choices: ['预发布环境', '生产环境'], multi_select: true,
-        }] : [] }));
+        pending_controls: pending ? pendingControls : [] }));
     } else if (path === `/v1/runs/${runId}/clarify`) {
       pending = false;
       res.end(JSON.stringify({ run_id: runId, prompt_id: 'ask', status: replyStatus }));
@@ -122,6 +124,7 @@ async function harness(t: TestContext, replyStatus = 'resolved', runEvents?: Jso
     return frames.find((frame) => frame.type === 'command_result' && frame.command_id === id);
   }
   return { calls, frames, restart, command,
+    setControls: (controls: JsonObject[]) => { pendingControls = controls; },
     status: () => {
       const frame = bridgeFrame(JSON.stringify({ type: 'topic_query', kind: 'status', request_id: randomUUID(),
         topic_id: topicId, session_id: sessionId, profile_ref: profileRef, include_context: true, include_reasoning: true }));
@@ -406,6 +409,32 @@ test('Canonical Gateway 按话题绑定的会话和当前版本切换思考强�
   const deferredId = randomUUID();
   await connector.command({ ...command, command_id: deferredId }, () => true);
   assert.equal(JSON.parse(spool.command(deferredId)!.result!).status, 'unknown');
+});
+
+test('HTTP Runs 与 Canonical 审批保留命令和说明，文件编辑仅投影标记', async (t) => {
+  const { command, frames, setControls } = await harness(t);
+  const base = { kind: 'approval', prompt_id: 'shell', execution_generation: 3, choices: ['once', 'deny'],
+    command: 'pwd\nls', description: '查看工作目录' };
+  const edit = { ...base, prompt_id: 'edit', command: 'Edit src/main.ts', description: 'Approve proposed file change',
+    edit: { path: 'src/main.ts', old_text: '原文件内容', new_text: '新文件内容' } };
+  setControls([base, edit, { ...base, prompt_id: 'long', command: 'x'.repeat(70 * 1024) }]);
+  const id = randomUUID();
+  await command({ kind: 'submit', body: { submission_id: id, text: '检查工作目录' } }, id);
+  await waitForQuestion(frames);
+  const http = frames.filter((frame) => frame.type === 'control');
+  assert.equal(http.length, 3);
+  for (const [i, payload] of [base, edit].entries()) {
+    const projection = normalizeCanonicalEvent({ type: 'approval.request', sessionId: 's', replayEpoch: 'r', sequence: '1', payload });
+    assert(projection?.type === 'approval.request');
+    const details = { command: payload.command, description: payload.description, ...(i === 1 && { edit: true }) };
+    assert.deepEqual(http[i].approval, details);
+    assert.deepEqual(projection.approval, details);
+    assert.deepEqual(http[i].choices, i === 1 ? ['deny'] : ['once', 'deny']);
+    assert.deepEqual(projection.choices, http[i].choices);
+    assert.equal(http[i].submission_id, id);
+  }
+  assert.equal(http[2].approval, undefined);
+  assert.deepEqual(http[2].choices, ['deny']);
 });
 
 test('HTTP Runs 投影多选问题并将回答转发给等待中的执行', async (t) => {

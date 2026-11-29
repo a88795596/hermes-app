@@ -57,6 +57,7 @@ function mount(file, name, props, speech, reduceMotion = true) {
       case "./model-picker": return { ModelPicker: "ModelPicker" };
       case "./settings-drawer": return { SettingsDrawer: "SettingsDrawer" };
       case "./answer-markdown": return { AnswerMarkdown: "AnswerMarkdown" };
+      case "./approval-content": return { ApprovalContent: "ApprovalContent" };
       case "./assistant-stream-border": return { AssistantStreamBorder: "AssistantStreamBorder" };
       case "./message-attachments": return { MessageAttachments: "MessageAttachments" };
       case "./native-command": return { NativeCommandSheet: "NativeCommandSheet" };
@@ -84,6 +85,35 @@ function find(node, predicate) {
 const flush = () => new Promise(setImmediate);
 const findSend = (tree) => find(tree, (node) => node.props.accessibilityLabel === "发送");
 const findList = (tree) => find(tree, (node) => node.type === "FlatList");
+
+test("命令和旧版长审批可展开原文，文件修改和工具调用分别展示目标", () => {
+  const command = "REPORT=./report.txt\n" + "echo checking\n".repeat(14) + "wc -l \"$REPORT\"";
+  const screen = (fields) => mount("approval-content", "ApprovalContent", { control: {
+    kind: "approval", prompt: command, status: "closed", answer: "once", ...fields,
+  }, submitted: false });
+  const label = (tree, value) => find(tree, (node) => node.type === "Text" && node.props.children === value);
+  for (const approval of [undefined, { command, description: "核对报表" }]) {
+    const card = screen({ approval });
+    let tree = card.render();
+    assert.ok(label(tree, approval ? "命令审批" : "操作审批"));
+    assert.ok(label(tree, "已允许本次"));
+    if (approval) assert.ok(label(tree, "核对报表"));
+    assert.equal(label(tree, command).props.numberOfLines, 2);
+    find(tree, (node) => node.props.accessibilityState?.expanded === false).props.onPress();
+    tree = card.render();
+    assert.equal(label(tree, command).props.numberOfLines, undefined);
+    assert.equal(label(tree, command).props.selectable, true);
+    assert.ok(label(tree, "收起详情"));
+  }
+  const edit = screen({ approval: { command: "Edit src/main.ts", description: "Approve proposed file change", edit: true } }).render();
+  assert.ok(label(edit, "文件修改审批"));
+  assert.ok(label(edit, "src/main.ts"));
+  const tool = screen({ approval: { command: "<search> (plugin approval rule)", description: "访问团队索引" } }).render();
+  assert.ok(label(tool, "工具调用审批"));
+  assert.ok(label(tool, "search"));
+  assert.ok(label(tool, "访问团队索引"));
+  assert.ok(label(screen({ approval: { command: "", description: "访问索引？" } }).render(), "访问索引？"));
+});
 
 test("底部选择框的返回、标题和关闭共用顶栏，忙碌时保留关闭保护", () => {
   let closed = 0;

@@ -1134,6 +1134,7 @@ export class CanonicalConnector {
     session.targets.set(id, { type: 'prompt', prompt: { ...prompt, choices: safeChoices.slice(0, 30) } });
     this.#saveControl(session, {
       control_id: id, kind: prompt.kind, prompt: visible,
+      ...(prompt.approval && visible.trim() && visible === prompt.prompt ? { approval: prompt.approval } : {}),
       choices: safeChoices, status: 'pending',
       ...(prompt.kind === 'clarify' && prompt.multiSelect ? { multi_select: true } : {}),
       ...(submissionId ? { submission_id: submissionId } : {}),
@@ -1171,7 +1172,8 @@ export class CanonicalConnector {
       prompt: boundedText(control.prompt, 64 * 1024).trim() || 'Hermes requires an answer',
       choices: [...new Set(control.choices.filter((choice) => text(choice, control.kind === 'clarify' ? MAX_CLARIFY_CHOICE_BYTES : 1024)))].slice(0, 30),
     };
-    const id = stableId([topicId, 'control', control.control_id, ...key, clean.submission_id ?? '', String(clean.multi_select ?? false)]);
+    const id = stableId([topicId, 'control', control.control_id, ...key, clean.submission_id ?? '', String(clean.multi_select ?? false),
+      ...(clean.approval ? [JSON.stringify(clean.approval)] : [])]);
     this.spool.record(topicId, [{ id, body: { ...clean, type: 'control', event_id: id, topic_id: topicId } }],
       undefined, undefined, [clean]);
   }

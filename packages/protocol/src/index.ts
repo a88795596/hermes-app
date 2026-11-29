@@ -98,9 +98,12 @@ export interface Control {
   control_id: string;
   kind: "approval" | "clarify";
   prompt: string;
+  approval?: { command: string; description: string; edit?: true };
   choices: string[];
   multi_select?: boolean;
   submission_id?: string;
+  // BFF 首次收到请求时，其前一条消息的 ID。null 表示请求在第一条消息之前。
+  after_message_id?: string | null;
   status: "pending" | "responding" | "closed" | "unknown";
   answer?: string;
   error?: string;
@@ -299,7 +302,7 @@ export type ConnectorEvent =
   | (EventEnvelope & { type: "topic_title"; session_id: string; title: string })
   | (EventEnvelope & Pick<Message, "message_id" | "submission_id" | "text" | "process" | "attachments" | "reply_status"> & { type: "message"; status: "streaming" | "final" })
   | (EventEnvelope & { type: "submission"; submission_id: string; status: Exclude<MessageStatus, "accepted">; error?: string })
-  | (EventEnvelope & Omit<Control, "answer" | "error"> & { type: "control" });
+  | (EventEnvelope & Omit<Control, "answer" | "error" | "after_message_id"> & { type: "control" });
 
 export type ConnectorFrame = CommandResult | ConnectorEvent | DeliveryFrame | TopicQueryResult | ManagementResult;
 export type BridgeFrame = Command | { type: "ack"; id: string } | TopicQuery | ManagementRequest;

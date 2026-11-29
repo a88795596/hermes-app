@@ -1,9 +1,21 @@
-import type { ConnectorFrame, InboxDelivery, MessageProcessStep, ModelResult, NativeCommand, NativeCommandResult, ReplyStatus, SessionStatus } from "@hermes-mobile/protocol";
+import type { ConnectorFrame, Control, InboxDelivery, MessageProcessStep, ModelResult, NativeCommand, NativeCommandResult, ReplyStatus, SessionStatus } from "@hermes-mobile/protocol";
 import { MAX_CLARIFY_CHOICE_BYTES, MAX_INBOX_TITLE_BYTES, MAX_MESSAGE_PROCESS_STEPS, MAX_MESSAGE_PROCESS_TEXT_BYTES, MAX_TOPIC_TITLE_BYTES, reasoningEfforts } from "@hermes-mobile/protocol";
 import { deliverySessionId, invalid, record, string, uuid } from "./validation.js";
 import { receivedAttachmentReferences } from "./received-attachments.js";
 
 const controlStatuses = ["pending", "responding", "closed", "unknown"] as const;
+
+function approvalDetails(value: unknown, kind: Control["kind"], prompt: string): NonNullable<Control["approval"]> {
+  const fields = record(value, ["command", "description", "edit"]);
+  if (kind !== "approval" || (fields.edit !== undefined && fields.edit !== true)) invalid("审批详情无效。");
+  const command = string(fields.command, "待审批命令", 64 * 1024, true);
+  const description = string(fields.description, "审批说明", 64 * 1024, true);
+  // 两种上游传输拼接旧版提示的顺序不同，详情必须能还原同一份请求。
+  if (![[command, description], [description, command]].some((parts) => parts.filter(Boolean).join("\n").trim() === prompt.trim())) {
+    invalid("审批详情与请求正文不一致。");
+  }
+  return { command, description, ...(fields.edit && { edit: true }) };
+}
 
 function option<const T extends string>(value: unknown, allowed: readonly T[]): T {
   if (typeof value !== "string" || !allowed.includes(value as T)) invalid("连接器的枚举值无效。");
@@ -209,14 +221,16 @@ export function connectorFrame(value: unknown): ConnectorFrame {
     }
     case "control": {
       const body = record(value, ["type", "event_id", "topic_id", "control_id", "kind", "prompt", "choices", "status",
-        "multi_select", "submission_id"]);
+        "multi_select", "submission_id", "approval"]);
       if (!Array.isArray(body.choices) || body.choices.length > 30) invalid("交互请求的选项无效。");
       if (body.multi_select !== undefined && (body.kind !== "clarify" || typeof body.multi_select !== "boolean")) {
         invalid("交互请求的多选标记无效。");
       }
+      const kind = option(body.kind, ["approval", "clarify"]);
+      const prompt = string(body.prompt, "交互请求提示", 64 * 1024);
       return { type, event_id: uuid(body.event_id, "事件 ID"), topic_id: uuid(body.topic_id, "话题 ID"),
-        control_id: uuid(body.control_id, "交互请求 ID"), kind: option(body.kind, ["approval", "clarify"]),
-        prompt: string(body.prompt, "交互请求提示", 64 * 1024),
+        control_id: uuid(body.control_id, "交互请求 ID"), kind, prompt,
+        ...(body.approval === undefined ? {} : { approval: approvalDetails(body.approval, kind, prompt) }),
         choices: body.choices.map((choice) => string(choice, "交互请求选项", body.kind === "clarify" ? MAX_CLARIFY_CHOICE_BYTES : 1024)),
         status: option(body.status, controlStatuses),
         ...(body.multi_select === undefined ? {} : { multi_select: body.multi_select }),

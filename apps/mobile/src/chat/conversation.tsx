@@ -13,6 +13,7 @@ import { motion, useReduceMotion } from "../ui/motion";
 import { profileLabel } from "../ui/text";
 import { Action, CloseButton, Field, Icon, Notice, useTheme } from "../ui/theme";
 import { AnswerMarkdown } from "./answer-markdown";
+import { ApprovalContent, approvalChoices } from "./approval-content";
 import { AssistantStreamBorder } from "./assistant-stream-border";
 import { sentImageSize, uploadImageUri } from "./attachment-content";
 import { pickAttachments } from "./attachments";
@@ -41,13 +42,6 @@ const toolStatus: Record<Extract<MessageProcessStep, { kind: "tool" }>["status"]
   failed: "失败",
   unknown: "结果未确认",
 };
-
-const approvalLabels = new Map([
-  ["once", "仅允许本次"],
-  ["session", "本次会话内允许"],
-  ["always", "始终允许"],
-  ["deny", "拒绝"],
-]);
 
 const transcriptGutter = 24;
 const touchSize = Platform.OS === "android" ? 48 : 44;
@@ -144,7 +138,7 @@ function ControlPrompt({
   const clarify = control.kind === "clarify";
   const showText = clarify && (!control.choices.length || other);
   const multiSelect = clarify && control.multi_select === true;
-  const choiceLabel = (choice: string) => clarify ? choice : approvalLabels.get(choice) ?? choice;
+  const choiceLabel = (choice: string) => clarify ? choice : approvalChoices.get(choice)?.label ?? choice;
   const secondaryAction = [chat.controlAction, { backgroundColor: "transparent", borderColor: colors.edge }];
 
   async function answer(value: string) {
@@ -187,17 +181,19 @@ function ControlPrompt({
 
   return (
     <View style={chat.control}>
-      <View style={chat.sectionHeader}>
-        <View style={[chat.sectionIcon, { backgroundColor: colors.tint }]}>
-          <Icon name={clarify ? "sparkle" : "approval"} size={17} color={colors.accent} />
+      {clarify ? <>
+        <View style={chat.sectionHeader}>
+          <View style={[chat.sectionIcon, { backgroundColor: colors.tint }]}>
+            <Icon name="sparkle" size={17} color={colors.accent} />
+          </View>
+          <Text accessibilityRole="header" style={[styles.heading, chat.sectionTitle]}>澄清问题</Text>
         </View>
-        <Text accessibilityRole="header" style={[styles.heading, chat.sectionTitle]}>{clarify ? "澄清问题" : "操作审批"}</Text>
-      </View>
-      <Text selectable style={[styles.text, chat.messageText, clarify && chat.clarifyPrompt]}>
-        {control.prompt === "Hermes requires an answer" ? "Hermes 正在等待回答。" : control.prompt}
-      </Text>
+        <Text selectable style={[styles.text, chat.messageText, chat.clarifyPrompt]}>
+          {control.prompt === "Hermes requires an answer" ? "Hermes 正在等待回答。" : control.prompt}
+        </Text>
+      </> : <ApprovalContent control={control} submitted={submitted} />}
       {control.status !== "pending" || submitted ? (
-        <Text accessibilityLiveRegion="polite" style={styles.muted}>
+        clarify && <Text accessibilityLiveRegion="polite" style={styles.muted}>
           {savedAnswer === "" ? "已跳过" : savedAnswer ? `你的答复：${choiceLabel(savedAnswer)}` : {
             responding: "正在发送答复…",
             pending: "正在发送答复…",
@@ -247,6 +243,32 @@ function ControlPrompt({
 }
 
 type TranscriptHandle = { followLatest: () => void };
+
+function transcriptOrder(messages: Message[], controls: Control[], userSubmissions: Map<string, Message>) {
+  const messageIds = new Set(messages.map((message) => message.message_id));
+  const after = new Map<string | null, Control[]>();
+  const unplaced: Control[] = [];
+  for (const control of controls) {
+    let anchor = control.after_message_id;
+    if (anchor === undefined || (anchor !== null && !messageIds.has(anchor))) {
+      anchor = control.submission_id ? userSubmissions.get(control.submission_id)?.message_id : undefined;
+    }
+    if (anchor === undefined) {
+      unplaced.push(control);
+    } else {
+      const group = after.get(anchor);
+      if (group) group.push(control);
+      else after.set(anchor, [control]);
+    }
+  }
+  const entries: (Message | Control)[] = [...(after.get(null) ?? [])];
+  for (const message of messages) {
+    entries.push(message);
+    for (const control of after.get(message.message_id) ?? []) entries.push(control);
+  }
+  return { entries, unplaced };
+}
+
 type TranscriptProps = {
   id: string;
   topic?: Topic;
@@ -287,25 +309,19 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
     else userSubmissions.set(message.submission_id, message);
   }
   const controls = workspace.detail?.controls ?? [];
-  const submitted = new Set(messages.filter((message) => message.role === "user").map((message) => message.submission_id));
-  const historyControls = new Map<string, Control[]>();
-  const trailingControls: Control[] = [];
-  for (const control of controls) {
-    const submission = control.submission_id;
-    if (!submission || !submitted.has(submission) || control.status !== "closed") {
-      trailingControls.push(control);
-      continue;
-    }
-    const group = historyControls.get(submission) ?? [];
-    group.push(control);
-    historyControls.set(submission, group);
-  }
+  const { entries, unplaced } = transcriptOrder(messages, controls, userSubmissions);
   const pending = workspace.pending
     .filter((item) => item.topic_id === id && !messages.some((message) => message.submission_id === item.submission_id))
     .sort((a, b) => a.created_at - b.created_at);
   const connected = workspace.network === "online" && workspace.connector_online === true;
   const canControl = active && connected;
   const attachmentsBlocked = connected && workspace.attachments_supported !== true;
+
+  function renderControl(control: Control) {
+    return <Animated.View key={`control-${control.control_id}`} style={!reduced && motion.reveal}>
+      <ControlPrompt control={control} enabled={canControl} onAnswer={workspace.answer} />
+    </Animated.View>;
+  }
 
   function keepLatestVisible() {
     if (focusTarget.current && targetMessageId) {
@@ -373,7 +389,12 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
           {workspace.streamTopic?.id !== id && <Text style={[styles.muted, chat.emptyDescription]}>给 Hermes 发送一条消息。</Text>}
         </View>
       )}
-      {messages.map((message, index) => {
+      {unplaced.length > 0 && <View style={chat.messageGroup}>
+        <Text style={styles.caption}>时间未知的请求</Text>
+        {unplaced.map(renderControl)}
+      </View>}
+      {entries.map((message, index) => {
+        if ("control_id" in message) return renderControl(message);
         const outgoing = message.role === "user";
         const process = !outgoing ? message.process : undefined;
         const warning = !outgoing ? message.reply_status?.warning : undefined;
@@ -387,8 +408,8 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
           ? "Hermes 正在回复…" : messageStatus[message.status]);
         if (!outgoing && !message.text && !message.attachments?.length && !process?.length && !warning && !review
           && (message.status === "final" || stopped)) return null;
-        const startGroup = messages[index - 1]?.role !== message.role;
-        const attachedControls = outgoing && message.submission_id ? historyControls.get(message.submission_id) : undefined;
+        const previous = entries[index - 1];
+        const startGroup = !previous || "control_id" in previous || previous.role !== message.role;
         return (
           <View key={message.message_id}
             onLayout={({ nativeEvent }) => {
@@ -423,9 +444,6 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
               {message.error && <Notice>{message.error}</Notice>}
             </View>
             {!!pendingProgress && <Text style={styles.caption}>{pendingProgress}</Text>}
-            {attachedControls?.map((control) => (
-              <ControlPrompt key={control.control_id} control={control} enabled={canControl} onAnswer={workspace.answer} />
-            ))}
           </View>
         );
       })}
@@ -453,11 +471,6 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
           ) : <Text style={[styles.caption, chat.outgoingStatus]}>
             {item.attachments?.length && attachmentsBlocked ? "更新连接器后发送" : "等待发送"}
           </Text>}
-        </Animated.View>
-      ))}
-      {trailingControls.map((control) => (
-        <Animated.View key={control.control_id} style={!reduced && motion.reveal}>
-          <ControlPrompt control={control} enabled={canControl} onAnswer={workspace.answer} />
         </Animated.View>
       ))}
     </ScrollView>

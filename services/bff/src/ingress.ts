@@ -208,6 +208,13 @@ export async function applyEvent(db: PoolClient, frame: ConnectorEvent, refs: Se
       prompt: frame.prompt, choices: frame.choices, status: frame.status,
       ...(frame.multi_select === undefined ? {} : { multi_select: frame.multi_select }),
       ...(submissionId ? { submission_id: submissionId } : {}) };
+    if (frame.approval) control.approval = frame.approval;
+    else if (existing?.data.prompt !== frame.prompt) delete control.approval;
+    // 回放可能只补回关闭事件，此时已知的所属轮次比回放时的末条消息更准确。
+    if (!existing && !(frame.status === "closed" && submissionId)) {
+      const last = await db.query<{ id: string }>("SELECT id FROM messages WHERE topic_id = $1 ORDER BY position DESC LIMIT 1", [topic.id]);
+      control.after_message_id = last.rows[0]?.id ?? null;
+    }
     await db.query("INSERT INTO controls (id, topic_id, data) VALUES ($1, $2, $3) ON CONFLICT (id) DO UPDATE SET data = excluded.data",
       [control.control_id, topic.id, control]);
   }
