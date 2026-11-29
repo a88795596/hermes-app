@@ -44,6 +44,9 @@ const toolStatus: Record<Extract<MessageProcessStep, { kind: "tool" }>["status"]
 };
 
 const transcriptGutter = 24;
+const transcriptTopPadding = 8;
+const messageGroupSpacing = 8;
+const sentBubbleTopGap = transcriptTopPadding + messageGroupSpacing;
 const touchSize = Platform.OS === "android" ? 48 : 44;
 const compactTokens = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 const profileReasoningLabel = "跟随配置档案";
@@ -242,7 +245,13 @@ function ControlPrompt({
   );
 }
 
-type TranscriptHandle = { followLatest: () => void };
+type TranscriptHandle = { focusSubmission: (topicId: string, submissionId: string) => void };
+type SubmissionAnchor = {
+  submissionId: string;
+  following: boolean;
+  minHeight?: number;
+  lastScroll?: { y: number; viewportHeight: number };
+};
 
 function transcriptOrder(messages: Message[], controls: Control[], userSubmissions: Map<string, Message>) {
   const messageIds = new Set(messages.map((message) => message.message_id));
@@ -298,7 +307,10 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
   const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
   const pinned = useRef(!targetMessageId);
   const focusTarget = useRef(Boolean(targetMessageId));
-  const messageOffsets = useRef(new Map<string, number>());
+  const messageOffsets = useRef(new Map<string, { rowTop: number; bubbleTop: number }>());
+  const submissionAnchor = useRef<SubmissionAnchor>(undefined);
+  const scrollSizes = useRef({ viewportHeight: 0, contentHeight: 0 });
+  const [anchorSpace, setAnchorSpace] = useState<{ submissionId: string; targetMessageId?: string; minHeight: number }>();
   const [refreshing, setRefreshing] = useState(false);
   const messages = workspace.detail?.messages ?? [];
   const userSubmissions = new Map<string, Message>();
@@ -310,9 +322,17 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
   }
   const controls = workspace.detail?.controls ?? [];
   const { entries, unplaced } = transcriptOrder(messages, controls, userSubmissions);
+  const lastEntry = entries.at(-1);
+  const startsPendingGroup = !lastEntry || "control_id" in lastEntry || lastEntry.role !== "user";
   const pending = workspace.pending
     .filter((item) => item.topic_id === id && !messages.some((message) => message.submission_id === item.submission_id))
     .sort((a, b) => a.created_at - b.created_at);
+  function submissionRowKey(submissionId: string) {
+    return userSubmissions.get(submissionId)?.message_id ??
+      (pending.some((item) => item.submission_id === submissionId) ? `pending:${submissionId}` : undefined);
+  }
+  const minHeight = anchorSpace && anchorSpace.targetMessageId === targetMessageId && submissionRowKey(anchorSpace.submissionId)
+    ? anchorSpace.minHeight : undefined;
   const connected = workspace.network === "online" && workspace.connector_online === true;
   const canControl = active && connected;
   const attachmentsBlocked = connected && workspace.attachments_supported !== true;
@@ -323,31 +343,70 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
     </Animated.View>;
   }
 
-  function keepLatestVisible() {
+  function keepScrollPosition() {
+    const anchor = submissionAnchor.current;
+    if (anchor) {
+      const row = submissionRowKey(anchor.submissionId);
+      const bubbleTop = row === undefined ? undefined : messageOffsets.current.get(row)?.bubbleTop;
+      const { viewportHeight, contentHeight } = scrollSizes.current;
+      if (bubbleTop !== undefined && viewportHeight > 0) {
+        const y = Math.max(0, bubbleTop - sentBubbleTopGap);
+        // A short reply still needs enough scrollable space to put the sent message at the top.
+        const minHeight = Math.ceil(y + viewportHeight);
+        if (anchor.minHeight !== minHeight) {
+          anchor.minHeight = minHeight;
+          setAnchorSpace({ submissionId: anchor.submissionId, targetMessageId, minHeight });
+        }
+        const previous = anchor.lastScroll;
+        if (anchor.following && contentHeight + 0.5 >= y + viewportHeight &&
+          (previous?.y !== y || previous.viewportHeight !== viewportHeight)) {
+          anchor.lastScroll = { y, viewportHeight };
+          scroll.current?.scrollTo({ y, animated: !previous && !reduced });
+        }
+      } else if (row === undefined && anchor.lastScroll) {
+        submissionAnchor.current = undefined;
+      }
+      if (anchor.following) return;
+    }
     if (focusTarget.current && targetMessageId) {
-      const y = messageOffsets.current.get(targetMessageId);
-      if (y !== undefined) scroll.current?.scrollTo({ y: Math.max(0, y - 8), animated: false });
+      const y = messageOffsets.current.get(targetMessageId)?.rowTop;
+      if (y !== undefined) scroll.current?.scrollTo({ y: Math.max(0, y - transcriptTopPadding), animated: false });
     } else if (pinned.current) scroll.current?.scrollToEnd({ animated: false });
   }
 
+  function recordMessageLayout(key: string, rowTop: number, submissionId?: string, bubbleInset = 0) {
+    messageOffsets.current.set(key, { rowTop, bubbleTop: rowTop + bubbleInset });
+    if ((key === targetMessageId && focusTarget.current) ||
+      (submissionId && submissionId === submissionAnchor.current?.submissionId)) keepScrollPosition();
+  }
+
+  function stopFollowing() {
+    focusTarget.current = false;
+    pinned.current = false;
+    if (submissionAnchor.current) submissionAnchor.current.following = false;
+  }
+
   useEffect(() => {
+    submissionAnchor.current = undefined;
     focusTarget.current = Boolean(targetMessageId);
     pinned.current = !targetMessageId;
-    const y = targetMessageId ? messageOffsets.current.get(targetMessageId) : undefined;
-    if (y !== undefined) scroll.current?.scrollTo({ y: Math.max(0, y - 8), animated: false });
+    const y = targetMessageId ? messageOffsets.current.get(targetMessageId)?.rowTop : undefined;
+    if (y !== undefined) scroll.current?.scrollTo({ y: Math.max(0, y - transcriptTopPadding), animated: false });
     else if (!targetMessageId) scroll.current?.scrollToEnd({ animated: false });
   }, [id, targetMessageId]);
 
-  useImperativeHandle(ref, () => ({ followLatest() {
+  useImperativeHandle(ref, () => ({ focusSubmission(topicId, submissionId) {
+    if (topicId !== id) return;
     focusTarget.current = false;
-    pinned.current = true;
-    scroll.current?.scrollToEnd({ animated: true });
+    pinned.current = false;
+    submissionAnchor.current = { submissionId, following: true };
+    keepScrollPosition();
   } }));
 
   return (
     <ScrollView
       ref={scroll}
-      contentContainerStyle={[chat.column, chat.transcript]}
+      contentContainerStyle={[chat.column, chat.transcript, minHeight !== undefined && { minHeight }]}
       keyboardShouldPersistTaps="handled"
       refreshControl={
         <RefreshControl
@@ -361,12 +420,21 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
           colors={[colors.accent]}
         />
       }
-      onContentSizeChange={keepLatestVisible}
-      onLayout={keepLatestVisible}
-      onScrollBeginDrag={() => { focusTarget.current = false; pinned.current = false; }}
-      onScroll={({ nativeEvent }) => {
-        if (!focusTarget.current) {
-          pinned.current = nativeEvent.contentSize.height - nativeEvent.layoutMeasurement.height - nativeEvent.contentOffset.y < 100;
+      onContentSizeChange={(_width, height) => {
+        scrollSizes.current.contentHeight = height;
+        keepScrollPosition();
+      }}
+      onLayout={({ nativeEvent }) => {
+        scrollSizes.current.viewportHeight = nativeEvent.layout.height;
+        keepScrollPosition();
+      }}
+      onScrollBeginDrag={stopFollowing}
+      {...(Platform.OS === "web" && { onWheel: stopFollowing, onTouchMove: stopFollowing })}
+      onScroll={({ nativeEvent: { contentSize, layoutMeasurement, contentOffset } }) => {
+        const anchor = submissionAnchor.current;
+        if (!focusTarget.current && !anchor?.following) {
+          const aboveSentMessage = anchor?.lastScroll && contentOffset.y < anchor.lastScroll.y - 1;
+          pinned.current = !aboveSentMessage && contentSize.height - layoutMeasurement.height - contentOffset.y < 100;
         }
       }}
       scrollEventThrottle={32}
@@ -412,10 +480,8 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
         const startGroup = !previous || "control_id" in previous || previous.role !== message.role;
         return (
           <View key={message.message_id}
-            onLayout={({ nativeEvent }) => {
-              messageOffsets.current.set(message.message_id, nativeEvent.layout.y);
-              if (message.message_id === targetMessageId && focusTarget.current) keepLatestVisible();
-            }}
+            onLayout={({ nativeEvent }) => recordMessageLayout(message.message_id, nativeEvent.layout.y,
+              outgoing ? message.submission_id : undefined, startGroup ? messageGroupSpacing : 0)}
             style={chat.messageGroup}>
             <View style={[chat.message, outgoing ? [chat.outgoing, { maxWidth: messageWidth }] : chat.incoming, startGroup && chat.startGroup]}>
               {!!process?.length && <ProcessTimeline steps={process} final={message.status === "final"} />}
@@ -447,8 +513,11 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
           </View>
         );
       })}
-      {pending.map((item) => (
-        <Animated.View key={item.submission_id} style={[chat.message, chat.outgoing, { maxWidth: messageWidth }, !reduced && motion.reveal]}>
+      {pending.map((item, index) => (
+        <Animated.View key={item.submission_id}
+          onLayout={({ nativeEvent }) => recordMessageLayout(`pending:${item.submission_id}`, nativeEvent.layout.y, item.submission_id)}
+          style={[chat.message, chat.outgoing, { maxWidth: messageWidth }, index === 0 && startsPendingGroup && chat.startGroup,
+            !reduced && motion.reveal]}>
           <View style={[chat.messageContent, chat.outgoingBubble, { backgroundColor: colors.tint },
             attachmentBubbleWidth(item.attachments)]}>
             {!!item.attachments?.length && <MessageAttachments items={item.attachments} outgoing onOpenLink={openLink} tint={colors.foreground} />}
@@ -716,13 +785,14 @@ export function Conversation({
         onDraftChange("");
         return;
       }
-      await workspace.enqueue({ submission_id: randomUUID(), topic_id: id, text, created_at: Date.now(),
+      const submissionId = randomUUID();
+      await workspace.enqueue({ submission_id: submissionId, topic_id: id, text, created_at: Date.now(),
         ...(attachments.length && { attachments }),
         ...(newProfileId && { profile_id: newProfileId }) });
       onDraftChange("");
       if (attachments.length) onAttachmentsChange([]);
       setCommandNotice(undefined);
-      transcript.current?.followLatest();
+      transcript.current?.focusSubmission(id, submissionId);
     } catch (failure) {
       haptic("error");
       setError(failure instanceof Error ? failure.message : "无法保存消息。");
@@ -931,7 +1001,7 @@ export function Conversation({
 
 const chat = StyleSheet.create({
   column: { width: "100%", maxWidth: 768, alignSelf: "center", paddingHorizontal: transcriptGutter },
-  transcript: { flexGrow: 1, paddingTop: 8, paddingBottom: 24, gap: 12 },
+  transcript: { flexGrow: 1, paddingTop: transcriptTopPadding, paddingBottom: 24, gap: 12 },
   empty: { flex: 1, justifyContent: "center", alignItems: "center", gap: 8, paddingBottom: 32 },
   emptyTitle: { textAlign: "center", fontSize: 24, lineHeight: 32, fontWeight: "700", marginTop: 8 },
   emptyDescription: { textAlign: "center", fontSize: 16, lineHeight: 23 },
@@ -956,7 +1026,7 @@ const chat = StyleSheet.create({
   controlChoice: { minHeight: 64, paddingVertical: 12 },
   incoming: { alignSelf: "stretch" },
   outgoing: { alignSelf: "flex-end", alignItems: "flex-end" },
-  startGroup: { marginTop: 8 },
+  startGroup: { marginTop: messageGroupSpacing },
   messageContent: { gap: 8, maxWidth: "100%" },
   incomingBody: { alignSelf: "stretch" },
   outgoingBubble: { borderRadius: 19, paddingHorizontal: outgoingBubblePadding, paddingVertical: 11 },

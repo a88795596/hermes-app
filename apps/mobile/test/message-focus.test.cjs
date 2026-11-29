@@ -6,6 +6,7 @@ const ts = require("typescript");
 function mount(props) {
   const values = [], effects = [], calls = [];
   let cursor = 0;
+  let submissions = 0;
   const exported = {};
   const jsx = (type, props, key) => type?.name === "ConversationTranscript" ? type(props) : ({ type, props, key });
   const source = ts.transpileModule(readFileSync(require.resolve("../src/chat/conversation.tsx"), "utf8"), {
@@ -37,7 +38,7 @@ function mount(props) {
       };
       case "react-native-reanimated": return { default: { View: "Animated.View" } };
       case "react-native-safe-area-context": return { useSafeAreaInsets: () => ({ top: 0 }) };
-      case "expo-crypto": return { randomUUID: () => "new-submission" };
+      case "expo-crypto": return { randomUUID: () => `submission-${++submissions}` };
       case "expo-web-browser": return {};
       case "@hermes-mobile/protocol": return { MAX_ATTACHMENTS: 5 };
       case "../ui/haptics": return { haptic() {} };
@@ -86,9 +87,11 @@ function find(node, predicate) {
 }
 const transcript = (tree) => find(tree, (node) => node.type === "ScrollView" && node.props.onContentSizeChange);
 const message = (tree, id) => find(tree, (node) => node.key === id);
-const layout = (node, y) => node.props.onLayout?.({ nativeEvent: { layout: { y } } });
+const layout = (node, y, height) => node.props.onLayout?.({ nativeEvent: { layout: { y, height } } });
 const reply = (message_id) => ({ message_id, role: "assistant", status: "final", text: message_id });
-const scrollEvent = (y) => ({ nativeEvent: { contentSize: { height: 1600 }, layoutMeasurement: { height: 600 }, contentOffset: { y } } });
+const scrollEvent = (y, contentHeight = 1600, viewportHeight = 600) => ({
+  nativeEvent: { contentSize: { height: contentHeight }, layoutMeasurement: { height: viewportHeight }, contentOffset: { y } },
+});
 function props(overrides = {}) {
   return { id: "topic", topic: { status: "ready" }, draft: "下一条", attachments: [], session: {},
     workspace: { ready: true, network: "online", connector_online: true, reasoning_supported: true,
@@ -209,26 +212,92 @@ test("切换通知目标能定位已布局的消息，切换话题不会保留�
   assert.equal(screen.calls.at(-1).kind, "end");
 });
 
-test("用户拖动后不再拉回通知消息，主动到底部或直接发送后恢复跟随", async () => {
-  for (const action of ["scroll", "send"]) {
-    const input = props({ targetMessageId: "reply" });
-    input.workspace.detail.messages = [reply("reply")];
-    const screen = mount(input);
-    const tree = screen.render();
-    layout(message(tree, "reply"), 480);
-    const list = transcript(tree);
-    if (action === "scroll") {
-      list.props.onScrollBeginDrag?.();
-      list.props.onScroll(scrollEvent(400));
-      screen.calls.length = 0;
-      list.props.onContentSizeChange();
-      assert.deepEqual(screen.calls, [], "用户阅读其他消息时不强制滚动");
-      list.props.onScroll(scrollEvent(1000));
-    } else {
-      find(tree, (node) => node.props.accessibilityLabel === "发送").props.onPress();
-      await new Promise(setImmediate);
-    }
-    list.props.onContentSizeChange();
-    assert.equal(screen.calls.at(-1).kind, "end");
+test("用户拖动后不再拉回通知消息，主动滚到底部后恢复跟随", () => {
+  const input = props({ targetMessageId: "reply" });
+  input.workspace.detail.messages = [reply("reply")];
+  const screen = mount(input);
+  const tree = screen.render();
+  layout(message(tree, "reply"), 480);
+  const list = transcript(tree);
+  list.props.onScrollBeginDrag?.();
+  list.props.onScroll(scrollEvent(400));
+  screen.calls.length = 0;
+  list.props.onContentSizeChange();
+  assert.deepEqual(screen.calls, [], "用户阅读其他消息时不强制滚动");
+  list.props.onScroll(scrollEvent(1000));
+  list.props.onContentSizeChange();
+  assert.deepEqual(screen.calls, [{ kind: "end" }]);
+});
+
+test("每次发送都在内容足够滚动后定位到本次的气泡", async () => {
+  const input = props({ targetMessageId: "reply" });
+  input.workspace.detail.messages = [reply("reply")];
+  input.workspace.enqueue = async (item) => { input.workspace.pending.push(item); };
+  const screen = mount(input);
+  let tree = screen.render();
+  layout(transcript(tree), 0, 600);
+  layout(message(tree, "reply"), 480);
+  transcript(tree).props.onContentSizeChange(390, 1000);
+
+  for (const { draft, bubbleTop, contentHeight, expectedHeight, expectedOffset } of [
+    { draft: "下一条", bubbleTop: 948, contentHeight: 1000, expectedHeight: 1532, expectedOffset: 932 },
+    { draft: "再问一条", bubbleTop: 1050, contentHeight: 1532, expectedHeight: 1634, expectedOffset: 1034 },
+  ]) {
+    input.draft = draft;
+    tree = screen.render();
+    screen.calls.length = 0;
+    find(tree, (node) => node.props.accessibilityLabel === "发送").props.onPress();
+    await new Promise(setImmediate);
+    tree = screen.render();
+    const sent = input.workspace.pending.at(-1);
+    layout(message(tree, sent.submission_id), bubbleTop);
+    transcript(tree).props.onContentSizeChange(390, contentHeight);
+    assert.deepEqual(screen.calls, [], "内容高度不足时等待新的布局");
+
+    const list = transcript(screen.render());
+    const minimumHeight = Object.assign({}, ...[list.props.contentContainerStyle].flat()).minHeight;
+    assert.equal(minimumHeight, expectedHeight);
+    list.props.onContentSizeChange(390, minimumHeight);
+    assert.deepEqual(screen.calls, [{ kind: "message", y: expectedOffset, animated: false }]);
   }
+});
+
+test("发送定位随服务端气泡更新，回复增长和手动上滑时保留阅读位置", async () => {
+  const input = props();
+  const earlier = reply("earlier");
+  input.workspace.detail.messages = [earlier];
+  input.workspace.enqueue = async (item) => { input.workspace.pending.push(item); };
+  const screen = mount(input);
+  let tree = screen.render();
+  layout(transcript(tree), 0, 600);
+  find(tree, (node) => node.props.accessibilityLabel === "发送").props.onPress();
+  await new Promise(setImmediate);
+  tree = screen.render();
+  const sent = input.workspace.pending[0];
+  layout(message(tree, sent.submission_id), 948);
+  transcript(screen.render()).props.onContentSizeChange(390, 1532);
+  screen.calls.length = 0;
+
+  input.workspace.pending = [];
+  input.workspace.detail.messages = [earlier, { ...reply("accepted"), role: "user", submission_id: sent.submission_id }, reply("answer")];
+  tree = screen.render();
+  layout(message(tree, "accepted"), 960);
+  const list = transcript(screen.render());
+  list.props.onContentSizeChange(390, 1600);
+  assert.deepEqual(screen.calls, [{ kind: "message", y: 952, animated: false }]);
+
+  screen.calls.length = 0;
+  list.props.onScroll(scrollEvent(952));
+  list.props.onContentSizeChange(390, 2200);
+  assert.deepEqual(screen.calls, [], "回复增长不拉到末尾");
+
+  layout(list, 0, 800);
+  transcript(screen.render()).props.onContentSizeChange(390, 2200);
+  assert.deepEqual(screen.calls, [{ kind: "message", y: 952, animated: false }], "可视区域变化后仍对齐到新消息");
+  screen.calls.length = 0;
+  list.props.onScrollBeginDrag();
+  list.props.onScroll(scrollEvent(928, 1752, 800));
+  layout(message(tree, "accepted"), 990);
+  list.props.onContentSizeChange(390, 2400);
+  assert.deepEqual(screen.calls, [], "主动翻阅后不重新定位到发送气泡");
 });
