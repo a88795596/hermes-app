@@ -171,6 +171,15 @@ Hermes 投递文件和消息时，`hermes_mobile:<session-id>` 会发送到指�
 
 打开聊天的「命令」菜单可查看当前连接能执行的命令。可用命令在前，不可用项在末尾显示原因，搜索后也按此顺序排列。Canonical 会话沿用官方 Web 和桌面客户端的网关接口。例如，`/compress --preview` 先预览压缩，`/undo 2` 撤回最近两轮上下文并将能还原的文本放回输入框，`/retry` 重新提交上一轮纯文本输入。`/new`（`/reset`）在原话题内重置 Hermes 上下文，App 保留已显示的消息。更新 BFF、Connector 和 App 后生效。[官方 Web 聊天命令](https://github.com/NousResearch/hermes-agent/blob/3b421578588243f920886e6fe79a6faa87ea026e/ui-tui/src/app/createSlashHandler.ts) · [官方桌面客户端会话命令](https://github.com/NousResearch/hermes-agent/blob/3b421578588243f920886e6fe79a6faa87ea026e/apps/desktop/src/app/session/hooks/use-prompt-actions/slash-session-commands.ts)
 
+长会话压缩期间可以关闭弹窗，重新输入相同命令可查看原请求。支持 `cli` 来源的网关会用它创建新话题，让 Hermes 能识别轮换后的会话。旧版 Connector 创建的 `tool` 会话若启用了轮换压缩，Hermes 0.23.1 会拒绝保存摘要。这些话题可以改用原地压缩。
+
+在 Hermes 主机上，用安装 Hermes 的 Python 环境运行下面的检查。脚本会核对话题与档案的绑定。若提示“需要原地压缩”，先备份该档案的 `state.db`，在网关停止期间追加 `--apply` 运行同一命令，再启动网关以加载已保存的会话配置。
+
+```sh
+python scripts/repair-tool-compression.py --connector-db /path/to/connector.sqlite \
+  --hermes-home /path/to/profile --topic "$TOPIC_ID"
+```
+
 按 Hermes 0.23.1 的内置目录统计，启用新版投递插件和控制台且设备能力齐备时，可用顶层命令数量如下。别名、子命令和自定义技能不单独计数。
 
 | 会话类型 | iOS 和 Android App | 网页版 |

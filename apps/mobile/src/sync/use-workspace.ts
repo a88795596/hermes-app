@@ -2,6 +2,7 @@ import type { DisplaySettings } from "../chat/client-commands";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppState } from "react-native";
 import { randomUUID } from "expo-crypto";
+import { compressionCommand } from "@hermes-mobile/protocol";
 import type { AttachmentUpload, Control, InboxItem, Message, MobileNotice, ModelRequest, ModelSelectionRequest, NativeCommandRequest, Profile, ProfilePreferencesUpdate, ReasoningEffort, ReasoningRequest, SessionStatus, Topic, TopicDetail, TopicHistoryPage } from "@hermes-mobile/protocol";
 import type { Session } from "../auth/session";
 import { openCache, type Cache } from "../db/cache";
@@ -835,14 +836,14 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
   }
 
   async function waitForRequest<T extends Exclude<ModelRequest | ReasoningRequest | NativeCommandRequest, { status: "pending" }>>(
-    path: string, requestId: string, input: object | undefined, signal: AbortSignal,
+    path: string, requestId: string, input: object | undefined, signal: AbortSignal, longRunning = false,
   ) {
     await call(path, { method: "POST", body: { request_id: requestId, ...input }, signal });
-    for (let tries = 0; tries < 50; tries += 1) {
+    for (let tries = 0; longRunning || tries < 50; tries += 1) {
       signal.throwIfAborted();
       const result = await call<T | { status: "pending" }>(`${path}/${requestId}`, { signal });
       if (result.status !== "pending") return result;
-      await new Promise((resolve) => setTimeout(resolve, 650));
+      await new Promise((resolve) => setTimeout(resolve, longRunning && tries >= 5 ? 2500 : 650));
     }
     throw new Error("Hermes 尚未确认请求，请重试以查看状态。");
   }
@@ -910,9 +911,20 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
     requestModel: (id: string, requestId: string, selection: ModelSelectionRequest | undefined, signal: AbortSignal) =>
       waitForRequest<Exclude<ModelRequest, { status: "pending" }>>(`/topics/${id}/model-requests`, requestId, selection, signal),
     requestNativeCommand: async (id: string, requestId: string, command: string, signal: AbortSignal, approval?: "once" | "always", confirmationId?: string) => {
+      const compressing = compressionCommand.test(command);
+      const key = `compression-request:${id}:${command}`;
+      if (compressing && cache) {
+        const saved = await cache.get<string>(key);
+        if (saved) requestId = saved;
+        else await cache.set(key, requestId);
+        signal.throwIfAborted();
+      }
       const result = await waitForRequest<Exclude<NativeCommandRequest, { status: "pending" }>>(
-        `/topics/${id}/command-requests`, requestId, { command, ...(approval && { approval }), ...(confirmationId && { confirmation_id: confirmationId }) }, signal,
+        `/topics/${id}/command-requests`, requestId, { command, ...(approval && { approval }), ...(confirmationId && { confirmation_id: confirmationId }) }, signal, compressing,
       );
+      if (compressing && result.status !== "unknown" && !signal.aborted && await cache?.get<string>(key) === requestId) {
+        await cache?.remove(key);
+      }
       if (result.status === "ok" && result.native_result.confirmation === undefined) {
         await Promise.all([directoryLoad.current, detailLoads.current.get(id)?.task]);
         await Promise.all([loadDirectory(), loadTopic(id)]);

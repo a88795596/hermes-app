@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { managementOperations, managementTimeout, MAX_ATTACHMENTS } from "@hermes-mobile/protocol";
+import { COMPRESSION_TIMEOUT_MS, compressionCommand, managementOperations, managementTimeout, MAX_ATTACHMENTS } from "@hermes-mobile/protocol";
 import type { BridgeFrame, Command, ManagementRequest, ManagementResult, TopicQuery, TopicQueryResult } from "@hermes-mobile/protocol";
 import type { FastifyInstance } from "fastify";
 import type { WebSocket } from "ws";
@@ -48,7 +48,7 @@ export function registerBridge(api: FastifyInstance, store: Store, refs: Set<str
       socket.close(1008, "已有连接器在线");
       return;
     }
-    const sent = new Map<string, number>();
+    const sent = new Map<string, number>(); // Receipt deadlines, independent of WebSocket liveness.
     const sessions = new Map<string, string>();
     const watches = new Set<string>();
     const reasoning = request.headers["x-hermes-mobile-reasoning"] === "1";
@@ -105,7 +105,11 @@ export function registerBridge(api: FastifyInstance, store: Store, refs: Set<str
               if (payload.session_id && sessions.get(payload.topic_id) !== payload.session_id) continue;
               if (!attachments && payload.kind === "submit" && payload.body.attachments) continue;
               await store.query("UPDATE commands SET dispatched = true WHERE id = $1 AND NOT dispatched", [payload.command_id]);
-              if (send(payload)) sent.set(payload.command_id, Date.now());
+              if (send(payload)) {
+                const budget = payload.kind === "native_command" && compressionCommand.test(payload.body.command)
+                  ? COMPRESSION_TIMEOUT_MS + 90_000 : 90_000;
+                sent.set(payload.command_id, Date.now() + budget);
+              }
             }
           } while (needsPump && isCurrent());
         } finally {
@@ -168,7 +172,7 @@ export function registerBridge(api: FastifyInstance, store: Store, refs: Set<str
       manage: request.headers["x-hermes-mobile-management"] === "1" ? manage : undefined };
     socket.on("pong", () => { alive = true; });
     const heartbeat = setInterval(() => {
-      if (!alive || [...sent.values()].some((sentAt) => Date.now() - sentAt > 90_000)) return socket.terminate();
+      if (!alive || [...sent.values()].some((deadline) => Date.now() > deadline)) return socket.terminate();
       alive = false;
       if (isCurrent()) socket.ping();
     }, 25_000);

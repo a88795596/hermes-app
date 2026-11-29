@@ -38,7 +38,7 @@ function mount(file, name, props, speech, reduceMotion = true, platform = "ios")
       case "react-native-safe-area-context": return { SafeAreaView: "SafeAreaView", useSafeAreaInsets: () => ({ top: 0 }) };
       case "expo-crypto": return { randomUUID: () => `request-${++requestSequence}` };
       case "expo-web-browser": return { openBrowserAsync: async () => {}, WebBrowserPresentationStyle: { PAGE_SHEET: "pageSheet" } };
-      case "@hermes-mobile/protocol": return { MAX_ATTACHMENTS: 5, reasoningEfforts: ["low", "high"] };
+      case "@hermes-mobile/protocol": return { ...require("@hermes-mobile/protocol"), MAX_ATTACHMENTS: 5, reasoningEfforts: ["low", "high"] };
       case "../ui/overlay": return { OverlayModal: "Modal" };
       case "../ui/haptics": return { haptic: (kind) => feedback.push(kind) };
       case "../ui/alerts": return { useAlert: () => ({ alert: (title, message, buttons, options) => alerts.push({ title, message, buttons, options }) }) };

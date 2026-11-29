@@ -2,6 +2,7 @@ import { randomUUID } from "expo-crypto";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { ActivityIndicator, ScrollView, StyleSheet, Text, View } from "react-native";
 import type { NativeCommandRequest } from "@hermes-mobile/protocol";
+import { compressionCommand } from "@hermes-mobile/protocol";
 import { haptic } from "../ui/haptics";
 import { Action, Notice, useTheme } from "../ui/theme";
 import { AnswerMarkdown } from "./answer-markdown";
@@ -76,9 +77,11 @@ export function NativeCommandSheet({ command, requestId, onRequest, onClose, onO
     return () => { pending.current?.abort(); pending.current = undefined; };
   }, []);
 
-  return <ComposerSheet title={confirmation !== undefined ? "命令确认" : "命令结果"} busy={busy} onClose={onClose}>
+  const compressing = busy && compressionCommand.test(command);
+  return <ComposerSheet title={confirmation !== undefined ? "命令确认" : "命令结果"} busy={busy && !compressing} onClose={onClose}>
     <Text selectable style={styles.heading}>{command}</Text>
     {busy && <ActivityIndicator accessibilityLabel="正在等待 Hermes 命令结果" color={colors.accent} />}
+    {compressing && <Text style={styles.muted}>正在压缩，关闭后可再次输入此命令查看结果。</Text>}
     {error && <Notice>{error}</Notice>}
     {retry && <Action title="查看结果" disabled={busy} onPress={() => void request()} />}
     {output !== undefined && <ScrollView style={layout.output}>

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { DEFAULT_TOPIC_TITLE, topicTitlePreview } from "@hermes-mobile/protocol";
+import { compressionCommand, DEFAULT_TOPIC_TITLE, isReadOnlyChatCommand, topicTitlePreview } from "@hermes-mobile/protocol";
 import type { Command, Control, Message, ModelSelectionRequest, ReasoningEffort, Topic } from "@hermes-mobile/protocol";
 import type { PoolClient } from "pg";
 import { storeAttachment, type ValidatedUpload } from "./attachments.js";
@@ -88,13 +88,17 @@ export const contextCommand = new RegExp(
   "^/(compress|compact|undo|retry|new|reset|branch|fork)([ \t]|$)|^/rewind[ \t]+(#[1-9][0-9]*|fork)[ \t]+", "i",
 );
 
-async function requireNoPendingContextCommand(db: PoolClient, topicId: string, recoverMoa = false) {
+async function requireNoPendingContextCommand(db: PoolClient, topicId: string,
+  options: { readOnly?: boolean; continueTurn?: boolean; recoverMoa?: boolean } = {}) {
   const pending = await db.query(`SELECT 1 FROM commands WHERE topic_id = $1
     AND payload->>'kind' = 'native_command'
     AND (payload->'body'->>'command') ~* $2
-    AND (result IS NULL OR result->>'status' = 'unknown') LIMIT 1`, [topicId, contextCommand.source]);
+    AND (result IS NULL OR result->>'status' = 'unknown')
+    AND NOT ($3::boolean AND (payload->'body'->>'command') ~* $4)
+    AND NOT ($5::boolean AND COALESCE(result->>'stable_compression_route', '') = 'true')
+    LIMIT 1`, [topicId, contextCommand.source, !!options.readOnly, compressionCommand.source, !!options.continueTurn]);
   if (pending.rowCount) throw new ApiError(409, "NATIVE_COMMAND_PENDING", "Hermes 仍在处理上下文命令，请查看原请求的执行结果，确认后再继续。");
-  await requireNoPendingMoa(db, topicId, recoverMoa);
+  await requireNoPendingMoa(db, topicId, options.recoverMoa);
 }
 
 async function requireSettledCommands(db: PoolClient, topicId: string, reset: boolean) {
@@ -115,7 +119,7 @@ export async function submit(db: PoolClient, refs: Set<string>, topicId: string,
   const saved = await prior<Message>(db, submissionId, "submit", topicId, body);
   if (saved) return saved;
   const sessionId = requireReady(row);
-  await requireNoPendingContextCommand(db, topicId);
+  await requireNoPendingContextCommand(db, topicId, { continueTurn: true });
   if (attachments.length && !attachmentsSupported) {
     throw new ApiError(409, "ATTACHMENTS_UNAVAILABLE", "更新 Hermes 连接器后可发送附件。");
   }
@@ -203,7 +207,7 @@ export async function requestNativeCommand(db: PoolClient, refs: Set<string>, to
   if (connection === "offline") throw new ApiError(503, "CONNECTOR_OFFLINE", "请连接 Hermes 后重试。");
   if (connection === "legacy") throw new ApiError(503, "NATIVE_COMMANDS_UNAVAILABLE", "请更新 Hermes 连接器以使用原生命令。");
   const moa = isMoaTurn(command);
-  await requireNoPendingContextCommand(db, topicId, moa);
+  await requireNoPendingContextCommand(db, topicId, { readOnly: isReadOnlyChatCommand(command), recoverMoa: moa });
   if (moa || contextCommand.test(command)) {
     await requireSettledCommands(db, topicId, /^\/(?:new|reset)(?:[ \t]|$)/iu.test(command));
   }
@@ -220,7 +224,7 @@ export async function respond(db: PoolClient, refs: Set<string>, controlId: stri
   const body = { control_id: controlId, response_id: responseId, answer };
   const saved = await prior<{ status: "responding" }>(db, responseId, "respond", controlId, body);
   if (saved) return { topicId: row.id, result: { status: saved.status } };
-  await requireNoPendingContextCommand(db, row.id);
+  await requireNoPendingContextCommand(db, row.id, { continueTurn: true });
   const sessionId = requireReady(row);
   if (control.data.status !== "pending") throw new ApiError(409, "CONTROL_ALREADY_HANDLED", "此请求已不再等待答复。");
   if (control.data.kind === "approval" && !control.data.choices.includes(answer)) {

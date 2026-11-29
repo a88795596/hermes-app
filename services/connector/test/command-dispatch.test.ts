@@ -40,6 +40,8 @@ test('生产 WebSocket 入口并行处理不同话题，同话题命令和同档
   let onConnected!: (peer: WebSocket) => void;
   const connected = new Promise<WebSocket>(resolve => { onConnected = resolve; });
   const results = new Map<string, CommandResult>();
+  const queryResults = new Map<string, string>();
+  let compressionPeer: WebSocket | undefined;
   let releaseCreate: (() => void) | undefined, releaseCompress: (() => void) | undefined;
   let creates = 0;
   server.on('connection', (peer, req) => {
@@ -48,19 +50,21 @@ test('生产 WebSocket 入口并行处理不同话题，同话题命令和同档
       peer.on('message', raw => {
         const result = JSON.parse(String(raw));
         if (result.type === 'command_result') results.set(result.command_id, result);
+        if (result.type === 'topic_query_result') queryResults.set(result.request_id, result.data?.kind);
       });
       return;
     }
     peer.send(JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { type: 'gateway.ready', payload: { session_authority: true } } }));
     peer.on('message', raw => {
       const { id, method, params: p } = JSON.parse(String(raw));
+      assert.notEqual(peer, compressionPeer, '长时间压缩不能占住查询连接');
       const reply = (result: object) => peer.send(JSON.stringify({ jsonrpc: '2.0', id, result }));
       const snapshot = { session_id: p.session_id ?? id, stored_session_id: p.session_id ?? id,
         authority_epoch: 1, replay_epoch: 'epoch', last_sequence: 0, subscription_id: 'sub', revision: 0,
         execution_generation: 0, running: false, pending: [], prompts: [], info: { profile_id: 'default' } };
       switch (method) {
         case 'runtime.describe': return reply({ ...endpoint, capabilities: ['durable-admission-v1', 'event-replay-v1'],
-          session_create: { sources: ['tool'], parameters: ['source', 'request_id'] } });
+          session_create: { sources: ['cli', 'tool'], parameters: ['source', 'request_id'] } });
         case 'client.capabilities': return reply({ server_requests: [] });
         case 'session.events.since': return reply({ snapshot_required: false, events: [] });
         case 'session.resume': return reply(snapshot);
@@ -68,9 +72,10 @@ test('生产 WebSocket 入口并行处理不同话题，同话题命令和同档
         case 'commands.catalog': return reply({ categories: [{ name: 'Session', pairs: [['/compress', '压缩'], ['/version', '版本']] }],
           canon: { '/compress': '/compress', '/version': '/version' } });
         case 'session.info': return reply({ profile_id: 'default', version: 'demo' });
-        case 'session.mutate': releaseCompress = () => reply({ session_id: p.session_id, operation: 'compress',
+        case 'session.mutate': compressionPeer = peer; releaseCompress = () => reply({ session_id: p.session_id, operation: 'compress',
           status: 'preview', lines: ['预览'] }); return;
         case 'session.create':
+          assert.equal(p.source, 'cli');
           if (++creates === 1) releaseCreate = () => reply(snapshot);
           else reply(snapshot);
           return;
@@ -105,8 +110,13 @@ test('生产 WebSocket 入口并行处理不同话题，同话题命令和同档
     assert.ok(done(), '未收到预期的网关操作或回执');
   }
   await until(() => !!releaseCreate && !!releaseCompress && results.has(other));
+  const read = command(topics[0], '/version');
+  const menu = randomUUID();
+  bridge.send(JSON.stringify({ type: 'topic_query', request_id: menu, kind: 'commands', topic_id: topics[0],
+    session_id: topics[0], profile_ref: 'default' }));
+  await until(() => queryResults.get(menu) === 'commands' && results.get(read)?.status === 'ok');
   assert.equal(creates, 1);
-  assert.ok(!results.has(queued));
+  await until(() => results.get(queued)?.status === 'ok');
   releaseCreate!();
   releaseCompress!();
   await until(() => [createA, createB, compress, queued, other].every(id => results.get(id)?.status === 'ok'));

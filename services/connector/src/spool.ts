@@ -231,6 +231,11 @@ export class Spool {
       const raw = this.#db.prepare('SELECT body FROM native_pending WHERE command_id = ?').get(id);
       if (!raw) return; // A replayed final receipt must not restore an older binding.
       const { binding, name, mutating, history, queueEdit } = JSON.parse(raw.body as string) as NativePending;
+      if (result.status === 'unknown' && result.stable_compression_route === true && history?.action.operation === 'compress') {
+        // The owner fences the commit against a later turn. Keep the exact request for reconciliation
+        // without pausing input or projections on its stable logical session.
+        this.#db.prepare("UPDATE native_pending SET mutating=0, body=json_set(body, '$.mutating', json('false')) WHERE command_id=?").run(id);
+      }
       if (queueEdit && result.status === 'ok') {
         const updated = (result.native_result as { queue_replacement?: { admission_id: string; submission_id: string; previous_submission_id: string } }).queue_replacement;
         if (!updated || updated.submission_id !== id || updated.previous_submission_id !== queueEdit.previousSubmission) {

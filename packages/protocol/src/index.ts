@@ -248,6 +248,15 @@ export function isNativePromptCommand(command: string): boolean {
   return /^\/(?:goal|plan|learn|init|moa|blueprint|bp|retry)(?:[ \t]|$)/iu.test(command) || nativePromptArgument(command) !== undefined;
 }
 
+/** Manual compression uses Hermes' LLM-backed mutation deadline. */
+export const COMPRESSION_TIMEOUT_MS = 11 * 60_000;
+export const compressionCommand = /^\/(?:compress|compact)(?:[ \t]|$)/i;
+
+export function isReadOnlyChatCommand(command: string): boolean {
+  return /^\/(?:status|version|usage|context|whoami)[ \t]*$/i.test(command)
+    || /^\/(?:help|commands)(?:[ \t]|$)/i.test(command);
+}
+
 export type NativeCommandRequest =
   | { status: "pending" }
   | { status: "ok"; native_result: NativeCommandResult }
@@ -318,6 +327,8 @@ export interface CommandResult {
   session_id?: string;
   admission_id?: string;
   steering?: boolean;
+  /** A lost canonical compression receipt cannot change the logical address used for new input. */
+  stable_compression_route?: true;
   error?: string;
   control_status?: Control["status"];
   model_result?: ModelResult;

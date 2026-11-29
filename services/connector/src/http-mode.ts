@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Command, ConnectorEvent, Control, ModelSelection, NativeCommandResult, ReasoningEffort, TopicQuery, TopicQueryData } from '@hermes-mobile/protocol';
-import { MAX_CLARIFY_CHOICE_BYTES, MAX_TOPIC_TITLE_BYTES } from '@hermes-mobile/protocol';
+import { isReadOnlyChatCommand, MAX_CLARIFY_CHOICE_BYTES, MAX_TOPIC_TITLE_BYTES } from '@hermes-mobile/protocol';
 import { attachmentBytes, attachmentFilename, type DownloadAttachment, type ReceiveAttachments } from './attachments.js';
 import { deliveryInstructions } from './delivery-context.js';
 import { integer, object, string } from './gateway.js';
@@ -509,8 +509,8 @@ export function createHttpConnector({ url, token, send, spool, downloadAttachmen
           const catalog = enableNativeCommands(originalCatalog, ['status', 'title']);
           const { entry, args } = resolveNativeCommand(command.body.command, catalog);
           if (!entry.supported) throw new NativeCommandFailure(entry.unavailable_reason || '当前会话通道未开放此原生命令。');
-          if (spool.nativePending(topic_id).length && (args || !['help', 'commands', 'version', 'status', 'usage', 'context',
-            'profile', 'bundles', 'title', 'restart'].includes(entry.name))) {
+          if (spool.nativePending(topic_id).length && !isReadOnlyChatCommand(`/${entry.name} ${args}`)
+            && (args || !['profile', 'bundles', 'title', 'restart'].includes(entry.name))) {
             throw new NativeCommandFailure('上一条原生命令的会话变更尚未确认，请等待结果后继续。');
           }
           if (!current() || shutdown.signal.aborted) throw new NativeCommandFailure('连接已中断，命令尚未执行。');

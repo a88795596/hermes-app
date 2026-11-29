@@ -1,5 +1,5 @@
 import { canonicalInteger, parseSessionSnapshot, type SessionSnapshot } from '@hermes-mobile/hermes-adapter';
-import { isNativePromptCommand, nativePromptArgument, MAX_NATIVE_PROMPT_BYTES, MAX_TOPIC_TITLE_BYTES, type NativeCommandResult, type CommandResult } from '@hermes-mobile/protocol';
+import { COMPRESSION_TIMEOUT_MS, isNativePromptCommand, nativePromptArgument, MAX_NATIVE_PROMPT_BYTES, MAX_TOPIC_TITLE_BYTES, type NativeCommandResult, type CommandResult } from '@hermes-mobile/protocol';
 import { deliveryInstructions } from './delivery-context.js';
 import { GatewayRefusal, integer, object, type Gateway, type JsonObject } from './gateway.js';
 import { NativeCommandFailure, nativeTitle } from './native-commands.js';
@@ -13,7 +13,7 @@ export type HistoryMutation = {
   generation: string;
   action: { operation: 'reset'; title?: string } | { operation: 'rewind'; rowId: string; turns: number; prompt?: string; retry?: true; edited?: true }
     | { operation: 'compress'; focus: string }
-    | { operation: 'branch'; title?: string; through?: string; fresh?: true; prefill?: string };
+    | { operation: 'branch'; title?: string; through?: string; fresh?: true; source?: 'cli' | 'tool'; prefill?: string };
 };
 
 const compactionMarkers = ['[CONTEXT COMPACTION', '[CONTEXT SUMMARY]:', '[END OF PRIOR CONTEXT'];
@@ -145,7 +145,8 @@ export async function executeHistoryMutation(gateway: Gateway, sessionId: string
   { revision, generation, action }: HistoryMutation): Promise<Required<Pick<CommandResult, 'native_result'>> & Pick<CommandResult, 'native_prompt'>> {
   const { operation } = action;
   if (action.operation === 'branch' && action.fresh) {
-    const created = parseSessionSnapshot(await gateway.rpc('session.create', { source: 'tool', request_id: id }, id));
+    // A fresh fork saved by an older Connector already used the tool source for this request ID.
+    const created = parseSessionSnapshot(await gateway.rpc('session.create', { source: action.source ?? 'tool', request_id: id }, id));
     checked(created.authorityEpoch === gateway.identity.authorityEpoch && created.sessionId !== sessionId && text(created.sessionId, 512));
     return branchReceipt(gateway, id, created.sessionId, action);
   }
@@ -158,9 +159,17 @@ export async function executeHistoryMutation(gateway: Gateway, sessionId: string
     reply = await gateway.rpc('session.mutate', { session_id: sessionId, request_id: id, operation, payload,
       expected_revision: canonicalInteger(revision), expected_generation: canonicalInteger(generation) }, id,
       // The native CLI allows eleven minutes for an LLM-backed manual compression.
-      operation === 'compress' ? 660_000 : undefined);
+      operation === 'compress' ? COMPRESSION_TIMEOUT_MS : undefined);
   } catch (error) {
     if (!(error instanceof GatewayRefusal)) throw error;
+    if (operation === 'compress' && (error.reason === 'storage_unavailable' || error.code === -32603)) {
+      // A projection may fail after commit. Only unchanged owner fences prove no compression was published.
+      const state = parseSessionSnapshot(await gateway.rpc('session.resume', { session_id: sessionId, omit_messages: true }));
+      if (state.sessionId === sessionId && state.authorityEpoch === gateway.identity.authorityEpoch
+        && state.revision === revision && state.executionGeneration === generation) {
+        throw new NativeCommandFailure('Hermes 未能保存压缩结果，原会话已保留，可以继续发送消息。');
+      }
+    }
     const messages: Record<string, string> = {
       session_busy: '当前会话正在运行，请等待回复结束。',
       unknown_execution: '当前回复的状态尚未确认，无法修改会话历史。',
@@ -168,6 +177,7 @@ export async function executeHistoryMutation(gateway: Gateway, sessionId: string
       stale_generation: '会话历史已变化，请重新检查后再执行。',
       invalid_params: 'Hermes 拒绝了本次会话操作的参数。',
       unsupported_compress_options: '当前网关不支持此压缩选项。',
+      nothing_to_compress: '当前会话没有可压缩的内容。',
       compression_checkpoint_required: '当前 Hermes 配置要求压缩前创建检查点。',
       runtime_coordination_required: '当前 Hermes 运行模式无法完成此会话操作。',
     };

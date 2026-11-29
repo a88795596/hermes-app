@@ -276,16 +276,18 @@ test('Canonical retry 只接受可还原的纯文本，未知结果按原撤回�
   assert.deepEqual(mutations[0].params.payload, { target_message_id: 4 });
 });
 
-test('Canonical 压缩遇到不确定结果时保留原请求和围栏，重启后恢复且不切换路由', { timeout: 6000 }, async (t) => {
+test('Canonical 压缩回执丢失后原话题可发消息，重启仍按原请求核对回执', { timeout: 6000 }, async (t) => {
   const app = harness(t);
   app.mutation(async () => { throw new Error('网关断开'); });
   const request = app.command('/compress here 3');
   await app.connector.command(request, () => true);
   assert.equal(app.receipt(request).status, 'unknown');
-  assert.equal(app.spool.nativePending(app.binding.topicId).length, 1);
-  const blocked = app.submit();
-  await app.connector.command(blocked, () => true);
-  assert.equal(app.receipt(blocked).status, 'error');
+  assert.equal(app.receipt(request).stable_compression_route, true);
+  assert.equal(app.spool.nativePending(app.binding.topicId).length, 0);
+  assert.equal(app.spool.nativeRequests(app.binding.topicId).length, 1);
+  const next = app.submit();
+  await app.connector.command(next, () => true);
+  assert.equal(app.receipt(next).status, 'ok');
   app.restart();
   app.mutation(async p => ({ session_id: app.binding.sessionId, operation: p.operation, revision: 2, execution_generation: 2,
     target_session_id: 'child', previous_target_session_id: app.binding.sessionId, summary: { headline: '压缩完成' } }));
@@ -298,7 +300,31 @@ test('Canonical 压缩遇到不确定结果时保留原请求和围栏，重启�
   assert.deepEqual(mutations[0].params, { session_id: app.binding.sessionId, request_id: request.command_id,
     operation: 'compress', payload: { focus: 'here 3' }, expected_revision: 1, expected_generation: 1 });
   assert.deepEqual(app.spool.nativePending(), []);
+  assert.deepEqual(app.spool.nativeRequests(), []);
   assert.equal(app.spool.binding(app.binding.topicId)?.sessionId, app.binding.sessionId);
+});
+
+test('Canonical 压缩存储失败且版本未变时结束原请求，释放发送和命令查询', async t => {
+  const app = harness(t);
+  app.mutation(async () => { throw new GatewayRefusal(4001, 'storage_unavailable'); });
+  const request = app.command('/compress');
+  await app.connector.command(request, () => true);
+  assert.equal(app.receipt(request).status, 'error');
+  assert.match(String(app.receipt(request).error), /可以继续发送/);
+  assert.deepEqual(app.spool.nativeRequests(), []);
+  const next = app.submit();
+  await app.connector.command(next, () => true);
+  assert.equal(app.receipt(next).status, 'ok');
+  assert.equal(app.calls.filter(c => c.method === 'session.mutate').length, 1);
+});
+
+test('Canonical 存储错误伴随版本变化不能断言压缩失败', async t => {
+  const app = harness(t);
+  app.mutation(async () => { app.externalTurn(); throw new GatewayRefusal(5001, 'storage_unavailable'); });
+  const request = app.command('/compress');
+  await app.connector.command(request, () => true);
+  assert.equal(app.receipt(request).status, 'unknown');
+  assert.equal(app.spool.nativeRequests().length, 1);
 });
 
 test('Canonical 明确拒绝、无效轮数和运行中的会话均不留下历史修改围栏', async (t) => {

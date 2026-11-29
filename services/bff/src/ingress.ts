@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { Command, CommandResult, ConnectorEvent, Control, DeliveryFrame, InboxDelivery, InboxItem, Message } from "@hermes-mobile/protocol";
-import { inboxTitle, isNativePromptCommand, nativePromptArgument } from "@hermes-mobile/protocol";
+import { compressionCommand, inboxTitle, isNativePromptCommand, nativePromptArgument } from "@hermes-mobile/protocol";
 import type { PoolClient } from "pg";
 import { contextCommand, isMoaTurn, submit, touchTopic } from "./mutations.js";
 import { profileId, topicRow } from "./projections.js";
@@ -43,11 +43,14 @@ export async function applyResult(db: PoolClient, frame: CommandResult, refs: Se
   const { payload, result } = command;
   const topic = await topicRow(db, payload.topic_id, refs);
   if (payload.profile_ref !== topic.profile_ref) invalid("命令绑定已不匹配。");
+  if (frame.stable_compression_route && (payload.kind !== "native_command" || !compressionCommand.test(payload.body.command)
+    || frame.status !== "unknown")) invalid("此请求不能确认压缩会话的路由。");
   if (payload.kind === "summarize_title") return topic;
   if (result) {
     // 压缩成功后绑定已旋转；相同的持久回执重发仍然需要确认。
     if (isDeepStrictEqual(result, frame)) return topic;
-    if (payload.kind !== "native_command" || result.status !== "unknown" || frame.status === "unknown") {
+    const recoveredRoute = frame.stable_compression_route && !result.stable_compression_route;
+    if (payload.kind !== "native_command" || result.status !== "unknown" || (frame.status === "unknown" && !recoveredRoute)) {
       conflict("命令结果与已保存的结果冲突。");
     }
   }
@@ -59,6 +62,9 @@ export async function applyResult(db: PoolClient, frame: CommandResult, refs: Se
   if (payload.session_id && payload.session_id !== topic.session_id && !historicalOutput) invalid("命令绑定已不匹配。");
   const isModel = payload.kind === "model_options" || payload.kind === "select_model";
   const isNative = payload.kind === "native_command";
+  if (result?.stable_compression_route && frame.native_result && Object.keys(frame.native_result).some(key => key !== "output")) {
+    invalid("原地续接的压缩回执只能返回命令输出。");
+  }
   if ((frame.native_result !== undefined && (!isNative || frame.status !== "ok")) ||
       (isNative && frame.status === "ok" && !frame.native_result)) invalid("命令的原生结果无效。");
   if (isNative && (frame.session_id !== undefined || frame.admission_id !== undefined || frame.control_status !== undefined)) {

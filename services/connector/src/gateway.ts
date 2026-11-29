@@ -58,6 +58,7 @@ export type GatewayConfig = { profile: string } & ({ binary: string } | { webapp
 
 export class Gateway {
   clarifyBatch = false;
+  sessionSource: 'cli' | 'tool' = 'tool';
   readonly #pending = new Map<string, Pending>();
   readonly ready: Promise<JsonObject>;
   #ping: ReturnType<typeof setInterval> | undefined;
@@ -192,11 +193,13 @@ export class Gateway {
         described.authorityEpoch !== owner.authorityEpoch)) || !Array.isArray(description.capabilities) ||
         !['durable-admission-v1', 'event-replay-v1'].every((item) => description.capabilities instanceof Array &&
           description.capabilities.includes(item)) ||
-        !Array.isArray(create?.sources) || !create.sources.includes('tool') ||
+        !Array.isArray(create?.sources) || (!create.sources.includes('cli') && !create.sources.includes('tool')) ||
         !Array.isArray(create.parameters) || !create.parameters.includes('source') || !create.parameters.includes('request_id')) {
         throw new Error('Hermes 运行时的身份或能力与会话协议要求不符');
       }
       gateway.#identity = described;
+      // Both use the CLI toolset. Hermes excludes tool-sourced children when following a compressed transcript.
+      gateway.sessionSource = create.sources.includes('cli') ? 'cli' : 'tool';
       const capabilities = await gateway.rpc('client.capabilities', { server_requests: true });
       if (!Array.isArray(capabilities.server_requests)) {
         throw new Error('Hermes 未协商服务端主动请求能力');

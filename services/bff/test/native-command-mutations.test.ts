@@ -67,6 +67,24 @@ test("PostgreSQL 并发重置、发送与命令续发保持绑定和幂等", { s
       assert.equal(topic.reasoning_effort, nextSession === oldSession ? "high" : null);
     }
 
+    {
+      const topicId = randomUUID(), id = randomUUID(), sessionId = "stable-route";
+      await store.query("INSERT INTO topics (id, profile_ref, title, status, session_id) VALUES ($1, 'work', '压缩', 'ready', $2)", [topicId, sessionId]);
+      await store.transaction(db => requestNativeCommand(db, refs, topicId, id, "/compress", "ready"));
+      const unknown: CommandResult = { type: "command_result", command_id: id, status: "unknown" };
+      const send = () => store.transaction(db => submit(db, refs, topicId, randomUUID(), "继续", [], false));
+      await store.transaction(db => applyResult(db, unknown, refs));
+      await assert.rejects(send(), { code: "NATIVE_COMMAND_PENDING" });
+      await store.transaction(db => applyResult(db, { ...unknown, stable_compression_route: true }, refs));
+      await send();
+      await assert.rejects(store.transaction(db => requestNativeCommand(db, refs, topicId, randomUUID(), "/new", "ready")),
+        { code: "NATIVE_COMMAND_PENDING" });
+      await assert.rejects(store.transaction(db => applyResult(db, { ...unknown, status: "ok", native_result: {
+        output: "变更路由", session_id: "other" } }, refs)), { statusCode: 422 });
+      await store.transaction(db => applyResult(db, { ...unknown, status: "ok", native_result: { output: "已压缩" } }, refs));
+      assert.equal((await store.query("SELECT session_id FROM topics WHERE id=$1", [topicId])).rows[0].session_id, sessionId);
+    }
+
     for (const command of ["/plan 新功能", "/retry", "/rewind #123 　编辑内容", "/q add 　clear"]) {
       const topicId = randomUUID(), commandId = randomUUID(), sessionId = randomUUID();
       await store.query("INSERT INTO topics (id, profile_ref, title, status, session_id) VALUES ($1, 'work', '计划', 'ready', $2)", [topicId, sessionId]);
@@ -210,7 +228,9 @@ test("PostgreSQL 原生命令回执原子旋转绑定、释放写入锁并保留
     await assert.rejects(store.transaction((db) => requestModel(db, refs, topicId, randomUUID(), { provider: "p", model: "m" })), blocked);
     await assert.rejects(store.transaction((db) => requestReasoning(db, refs, topicId, randomUUID(), "high", "ready")), blocked);
     await assert.rejects(store.transaction((db) => respond(db, refs, controlId, randomUUID(), "yes")), blocked);
-    await assert.rejects(store.transaction((db) => requestNativeCommand(db, refs, topicId, randomUUID(), "/context", "ready")), blocked);
+    const context = await enqueue("/context");
+    await sendResult({ type: "command_result", command_id: context.command_id, status: "ok", native_result: { output: "上下文" } });
+    await assert.rejects(store.transaction((db) => requestNativeCommand(db, refs, topicId, randomUUID(), "/reset", "ready")), blocked);
     await store.transaction((db) => requestNativeCommand(db, refs, topicId, compress.command_id, "/compact", "ready"));
     const unknown: CommandResult = { type: "command_result", command_id: compress.command_id, status: "unknown", error: "等待原生回执" };
     await sendResult(unknown);

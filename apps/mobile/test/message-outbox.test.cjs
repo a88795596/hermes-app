@@ -75,6 +75,7 @@ async function workspace(cache, submit, messages = [], options = {}) {
   new Function("exports", "require", "WebSocket", "setInterval", "clearInterval", "setTimeout", "clearTimeout", source)(
     exports, (name) => {
       if (name === "react") return react;
+      if (name === "@hermes-mobile/protocol") return require(name);
       if (name === "react-native") return { AppState: { currentState: "active",
         addEventListener: (_event, listener) => { changeAppState = listener; return { remove() {} }; } } };
       if (name === "../db/cache") return { openCache: async () => cache };
@@ -111,6 +112,10 @@ async function workspace(cache, submit, messages = [], options = {}) {
   return { get current() { return current; }, settle, close: () => cleanup.forEach((dispose) => dispose?.()),
     async pollStatus() {
       for (const [id, timer] of [...timers]) if (timer.ms === 3000) { timers.delete(id); timer.callback(); }
+      await settle();
+    },
+    async pollCompression() {
+      for (const [id, timer] of [...timers]) if (timer.ms === 650 || timer.ms === 2500) { timers.delete(id); timer.callback(); }
       await settle();
     },
     async selectTopic(id) { selectedTopic = id; render(); await settle(); },
@@ -547,6 +552,32 @@ test("原生命令断线后用同一请求编号查询，不生成普通聊天�
   ]);
   assert.deepEqual(app.current.pending, []);
   assert.deepEqual(app.current.detail.messages, []);
+});
+
+test("长会话压缩超过普通轮询上限后继续等待，关闭并重开恢复原回执", async t => {
+  const cache = memoryCache(), posts = [];
+  let polls = 0, finished = false;
+  const app = await workspace(cache, async (path, options) => {
+    if (options.method === "POST") { posts.push(options.body.request_id); return { status: "pending" }; }
+    assert.match(path, /\/original$/);
+    polls++;
+    return finished ? { status: "ok", native_result: { output: "完成" } } : { status: "pending" };
+  });
+  t.after(app.close);
+  const controller = new AbortController();
+  const first = app.current.requestNativeCommand("topic", "original", "/compact", controller.signal);
+  await app.settle();
+  for (let i = 0; i < 55; i++) await app.pollCompression();
+  assert.ok(polls > 50);
+  const aborted = assert.rejects(first, { name: "AbortError" });
+  controller.abort();
+  await app.pollCompression();
+  await aborted;
+  finished = true;
+  const result = await app.current.requestNativeCommand("topic", "reopened", "/compact", new AbortController().signal);
+  assert.equal(result.native_result.output, "完成");
+  assert.deepEqual(posts, ["original", "original"]);
+  assert.deepEqual(await cache.list("compression-request:topic:"), []);
 });
 
 test("原生命令审批原样提交，断线重试保留请求编号、命令和审批选择", async (t) => {
