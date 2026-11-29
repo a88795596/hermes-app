@@ -89,7 +89,8 @@ test("冷启动和事件监听收到同一次点击时仅打开一次目标消�
   const notification = response("notification-1", target);
   const runtime = loadNotifications(notification);
   const opened = [], errors = [];
-  const stop = runtime.observeNotificationOpens(async (value) => { opened.push(value); }, (error) => errors.push(error));
+  const stop = runtime.observeNotificationOpens(async (value) => { opened.push(value); }, (error) => errors.push(error),
+    () => assert.fail("有效启动通知应优先打开目标"));
   runtime.emit(notification);
   await flush();
   assert.deepEqual(opened, [target]);
@@ -100,6 +101,17 @@ test("冷启动和事件监听收到同一次点击时仅打开一次目标消�
   assert.deepEqual(opened, [target]);
   stop();
   assert.equal(runtime.removed, true);
+});
+
+test("启动时没有可打开的通知才继续普通首页导航", async () => {
+  for (const initial of [null, response("invalid", { topic_id: "missing-message" })]) {
+    const runtime = loadNotifications(initial);
+    let ordinaryLaunches = 0;
+    const stop = runtime.observeNotificationOpens(async () => assert.fail("没有目标"), assert.fail, () => { ordinaryLaunches++; });
+    await flush();
+    assert.equal(ordinaryLaunches, 1);
+    stop();
+  }
 });
 
 test("收件箱点击保留原有定位，通知中的 URL 不能决定跳转", async () => {

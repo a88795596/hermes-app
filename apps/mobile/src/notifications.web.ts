@@ -4,7 +4,9 @@ export const pushAvailable = false;
 
 export function observeNotificationOpens(
   _onOpen: (target: PushNotificationData) => Promise<void>, _onError: (error: unknown) => void,
+  onNoInitialOpen?: () => void,
 ): () => void {
+  onNoInitialOpen?.();
   return () => {};
 }
 

@@ -236,6 +236,39 @@ test("相邻页不展示归档或其他 Profile 的会话", async (t) => {
   }
 });
 
+test("通知恢复未预载档案的持续会话，并在旧读取后保存完成的回复", async (t) => {
+  const cache = memoryCache(), server = streamServer();
+  const target = { topic_id: "work-stream", profile_id: "work", status: "ready", title: "工作记录" };
+  const detail = { topic: target, messages: [], controls: [] };
+  const completed = { ...detail, messages: [{ message_id: "reply", role: "assistant", status: "final", text: "已完成" }] };
+  await cache.set("infinite-flow", true);
+  await cache.set("infinite-topic:work", target.topic_id);
+  let finishEarlier;
+  let reads = 0;
+  const app = await workspace(cache, async (path) => {
+    assert.equal(path, "/topics/work-stream");
+    if (++reads === 1) return new Promise((resolve) => { finishEarlier = resolve; });
+    return completed;
+  }, [], { ...server.options, streamProfile: undefined, profiles: () => [...server.options.profiles(), { profile_id: "work" }] });
+  t.after(app.close);
+  assert.equal(app.current.streamTopics.work, undefined);
+  const signal = new AbortController().signal;
+  const earlier = app.current.readNotificationTopic(target.topic_id, signal);
+  const opening = app.current.readNotificationTopic(target.topic_id, signal);
+  assert.equal(reads, 1);
+  finishEarlier(detail);
+  await earlier;
+  assert.deepEqual(await opening, completed);
+  assert.equal(await app.current.restoreNotificationStream(target), true);
+  await app.settle();
+  assert.equal(app.current.streamTopics.work.id, target.topic_id);
+  assert.deepEqual(app.current.topicDetails[target.topic_id], completed);
+  assert.deepEqual(await cache.get("topic:work-stream"), completed);
+  assert.equal(await app.current.restoreNotificationStream({ ...target, topic_id: "older" }), false);
+  assert.equal(await app.current.restoreNotificationStream({ ...target, archived: true }), false);
+  assert.equal(await cache.get("infinite-topic:work"), target.topic_id);
+});
+
 test("持续会话 ID 读写短暂失败后刷新可恢复，保存成功前不创建远端会话", async (t) => {
   for (const operation of ["get", "set"]) {
     const cache = memoryCache(), server = streamServer();

@@ -33,6 +33,13 @@ const sections = {
   settings: { title: "设置", icon: "settings", activeIcon: "settingsActive" },
 } as const;
 type Page = Section | "profiles" | "manage" | "connection" | "archive" | "version" | ManagementPage;
+type WorkspaceParams = {
+  page?: Page | "conversation" | "inbox-item";
+  topicId?: string;
+  messageId?: string;
+  newProfileId?: string;
+  archived?: string;
+};
 const tabs = Object.keys(sections) as Section[];
 
 function BackLink({ title, onPress }: { title: string; onPress: () => void }) {
@@ -60,7 +67,7 @@ function ConnectionRow({ icon, label, value, online }: { icon: IconName; label: 
   );
 }
 
-function Workspace() {
+function Workspace({ params }: { params: WorkspaceParams }) {
   const alert = useAlert();
   const { colors, styles } = useTheme();
   const router = useRouter();
@@ -77,8 +84,7 @@ function Workspace() {
   const [profileTarget, setProfileTarget] = useState<string>();
   const [managementTabsVisible, setManagementTabsVisible] = useState(true);
   const updateDisabled = Platform.OS === "web" || !!updateStatus;
-  const params = useLocalSearchParams<{ page?: Page | "conversation" | "inbox-item"; topicId?: string; messageId?: string; newProfileId?: string; archived?: string }>();
-  const { session, onSignOut, workspace, section: rootSection, setSection,
+  const { session, onSignOut, workspace, openingNotification, section: rootSection, setSection,
     profileId, setProfileId, inboxProfileId, setInboxProfileId, inboxItem: selectedInboxItem, setInboxItem,
     drafts, setDrafts, draftAttachments, setDraftAttachments,
     signingOut, setSigningOut, push, setPush, error, setError, archiveInFlight: archiveInFlightRef, archiving, setArchiving } = useWorkspaceContext();
@@ -342,7 +348,7 @@ function Workspace() {
     router.push({ pathname: "/[page]", params: { page: "conversation", topicId: randomUUID(), newProfileId } });
   }
 
-  if (!workspace.ready) return <View style={styles.pairContent}>
+  if (!workspace.ready || openingNotification) return <View style={styles.pairContent}>
     {workspace.storageError ? <Notice>{workspace.storageError}</Notice>
       : <ActivityIndicator accessibilityLabel="正在恢复工作区" color={colors.accent} />}
   </View>;
@@ -373,7 +379,7 @@ function Workspace() {
         <Conversation
           key={infiniteHome ? "infinite" : id}
           id={id}
-          targetMessageId={typeof params.messageId === "string" ? params.messageId : undefined}
+          targetMessageId={id === params.topicId && typeof params.messageId === "string" ? params.messageId : undefined}
           topic={topic}
           newProfileId={newProfileId}
           settingsOpen={chatSettingsOpen}
@@ -400,6 +406,7 @@ function Workspace() {
                 importantForAccessibility={active ? "auto" : "no-hide-descendants"}>
                 <ConversationTranscript {...props} ref={active ? props.ref : undefined} active={active}
                   id={stream?.id ?? ""} newProfileId={item.profile_id}
+                  targetMessageId={stream?.id === params.topicId ? props.targetMessageId : undefined}
                   topic={detail?.topic ?? workspace.topics.find((topic) => topic.topic_id === stream?.id)}
                   workspace={{ ...workspace, detail, streamTopic: stream ?? { id: "", profileId: item.profile_id },
                     error: active ? workspace.error : undefined, storageError: active ? workspace.storageError : undefined }} />
@@ -587,7 +594,8 @@ function Workspace() {
 
 export default function WorkspaceScreen() {
   const { styles } = useTheme();
-  return <SafeAreaView style={[styles.frame, layout.clip]}><Workspace /></SafeAreaView>;
+  const params = useLocalSearchParams<WorkspaceParams>();
+  return <SafeAreaView style={[styles.frame, layout.clip]}><Workspace key={params.messageId} params={params} /></SafeAreaView>;
 }
 
 const layout = StyleSheet.create({

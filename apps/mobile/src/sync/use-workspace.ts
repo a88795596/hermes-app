@@ -336,14 +336,18 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
     }
   }
 
-  const loadTopic = useCallback((id: string) => {
+  const loadTopic = useCallback((id: string, notificationSignal?: AbortSignal) => {
     if (!cache || !active.current || revoked.current) return Promise.resolve(undefined);
     const existing = detailLoads.current.get(id);
-    if (existing) return existing;
-    const task = (async () => {
+    if (existing && !notificationSignal) return existing;
+    const request = (async () => {
+      // 通知需要完成后的快照，等较早的同步落盘再读取。
+      if (existing) await existing;
+      if (!active.current || revoked.current || notificationSignal?.aborted) return;
       try {
-        const next = await call<TopicDetail>(`/topics/${id}`);
-        if (!active.current || revoked.current) return;
+        const next = await call<TopicDetail>(`/topics/${id}`, { signal: notificationSignal });
+        if (!active.current || revoked.current || notificationSignal?.aborted) return;
+        if (next.topic.topic_id !== id) throw new Error("找不到对应的会话。");
         await cache.set(topicKey(id), next);
         if (active.current && !revoked.current) {
           setTopicDetails((current) => ({ ...current, [id]: next }));
@@ -357,7 +361,7 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
         }
         return next;
       } catch (failure) {
-        if (!active.current || revoked.current) return;
+        if (!active.current || revoked.current || notificationSignal?.aborted) return;
         if (failure instanceof ApiError && failure.status === 404) {
           setTopicDetails((current) => { const next = { ...current }; delete next[id]; return next; });
           await cache.remove(topicKey(id)).catch(() => {});
@@ -366,13 +370,25 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
           if (!isPermanentApiFailure(failure)) syncNeedsRetry.current = true;
           setError(failure instanceof Error ? failure.message : "无法刷新话题。");
         }
-      } finally {
-        detailLoads.current.delete(id);
+        throw failure;
       }
     })();
+    const task = request.catch(() => undefined).finally(() => {
+      if (detailLoads.current.get(id) === task) detailLoads.current.delete(id);
+    });
     detailLoads.current.set(id, task);
-    return task;
+    return notificationSignal ? request : task;
   }, [cache, call]);
+
+  const restoreNotificationStream = useCallback(async (topic: Topic) => {
+    if (!infiniteFlow || topic.archived
+      || !currentDirectory.current.profiles.some((profile) => profile.profile_id === topic.profile_id)) return false;
+    const id = await cache?.get<string>(`infinite-topic:${topic.profile_id}`).catch(() => undefined);
+    if (id !== topic.topic_id || !active.current || revoked.current) return false;
+    const profileId = topic.profile_id;
+    setStreamTopics((current) => current[profileId]?.id === id ? current : { ...current, [profileId]: { id, profileId } });
+    return true;
+  }, [cache, infiniteFlow]);
 
   const prepareTopic = useCallback(async (id: string, profileId: string, signal?: AbortSignal) => {
     let topic = await createTopic(id, profileId, signal);
@@ -692,6 +708,8 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
     setInfiniteFlow,
     streamTopic,
     streamTopics,
+    restoreNotificationStream,
+    readNotificationTopic: loadTopic,
     topicDetails,
     detail: detail?.topic.topic_id === topicId ? detail : undefined,
     sessionStatus,

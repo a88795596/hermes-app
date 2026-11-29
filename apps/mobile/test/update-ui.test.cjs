@@ -95,7 +95,7 @@ function mountWorkspace({ update, message, downloaded = false, reloadError, para
     }
   });
   const workspace = exports.default().props.children;
-  const render = () => { cursor = 0; focusEffects.length = 0; return workspace.type(); };
+  const render = () => { cursor = 0; focusEffects.length = 0; return workspace.type(workspace.props); };
   return { alerts, choices, reloadChoices, statuses, feedback, state, render, focusEffects, screen: render(), checks: () => checks };
 }
 

@@ -14,6 +14,7 @@ Notifications.setNotificationHandler({
 
 export function observeNotificationOpens(
   onOpen: (target: PushNotificationData) => Promise<void>, onError: (error: unknown) => void,
+  onNoInitialOpen?: () => void,
 ): () => void {
   let active = true;
   const handled = new Set<string>();
@@ -21,17 +22,17 @@ export function observeNotificationOpens(
   const responseKey = (response: Notifications.NotificationResponse) =>
     `${response.notification.request.identifier}:${response.actionIdentifier}`;
   function receive(response: Notifications.NotificationResponse | null) {
-    if (!active || !response || response.actionIdentifier !== Notifications.DEFAULT_ACTION_IDENTIFIER) return;
+    if (!active || !response || response.actionIdentifier !== Notifications.DEFAULT_ACTION_IDENTIFIER) return false;
     const data = response.notification.request.content.data;
-    if (!data || typeof data !== "object" || Array.isArray(data)) return;
+    if (!data || typeof data !== "object" || Array.isArray(data)) return false;
     let target: PushNotificationData;
     if (safeId(data.inbox_id) && data.topic_id === undefined && data.message_id === undefined) {
       target = { inbox_id: data.inbox_id };
     } else if (safeId(data.topic_id) && safeId(data.message_id) && data.inbox_id === undefined) {
       target = { topic_id: data.topic_id, message_id: data.message_id };
-    } else return;
+    } else return false;
     const key = responseKey(response);
-    if (handled.has(key)) return;
+    if (handled.has(key)) return true;
     handled.add(key);
     void Promise.resolve().then(async () => {
       if (!active) return;
@@ -44,9 +45,12 @@ export function observeNotificationOpens(
       handled.delete(key);
       onError(error);
     });
+    return true;
   }
   const subscription = Notifications.addNotificationResponseReceivedListener(receive);
-  try { receive(Notifications.getLastNotificationResponse()); } catch (error) { onError(error); }
+  try {
+    if (!receive(Notifications.getLastNotificationResponse())) onNoInitialOpen?.();
+  } catch (error) { onError(error); }
   return () => { active = false; subscription.remove(); };
 }
 

@@ -74,7 +74,7 @@ function mount({ enabled = false, section = "topics", params = {}, profiles } = 
   new Function("exports", "require", source)(exported, (name) => {
     assert.ok(name in modules, name); return modules[name];
   });
-  return { context, events, render() { cursor = 0; const root = exported.default(); return root.props.children.type(); } };
+  return { context, events, render() { cursor = 0; const screen = exported.default().props.children; return screen.type(screen.props); } };
 }
 
 function find(node, predicate) {
@@ -185,4 +185,36 @@ test("仅消息区分页，各页按 Profile 绑定数据，落页后更换顶�
   assert.ok(find(app.render(), (node) => node.props.children === "研究助手"));
   app.context.workspace.streamTopic = undefined;
   assert.ok(find(app.render(), (node) => node.type === "Conversation"), "分配新会话期间不能卸载 Pager");
+});
+
+test("打开持续会话通知后只有目标会话定位回复，切换档案不会带走消息定位", () => {
+  const app = mount({ enabled: true, params: { topicId: "research-stream", messageId: "reply" } });
+  app.context.profileId = "research";
+  app.context.workspace.streamTopic = app.context.workspace.streamTopics.research;
+  let chat = find(app.render(), (node) => node.type === "Conversation");
+  assert.equal(chat.props.id, "research-stream");
+  assert.equal(chat.props.targetMessageId, "reply");
+  const pager = chat.props.renderTranscript({ targetMessageId: chat.props.targetMessageId });
+  const [daily, research] = pager.props.children;
+  assert.equal(daily.props.children.props.targetMessageId, undefined);
+  assert.equal(research.props.children.props.targetMessageId, "reply");
+  pager.props.onSelect("daily");
+  app.context.workspace.streamTopic = app.context.workspace.streamTopics.daily;
+  chat = find(app.render(), (node) => node.type === "Conversation");
+  assert.equal(chat.props.targetMessageId, undefined);
+});
+
+test("从通知进入普通或归档会话时，直接渲染该会话的消息", () => {
+  const launching = mount();
+  launching.context.openingNotification = true;
+  assert.ok(find(launching.render(), (node) => node.props.accessibilityLabel === "正在恢复工作区"));
+  assert.equal(find(launching.render(), (node) => node.props.accessibilityLabel === "新建会话"), undefined);
+  for (const enabled of [false, true]) {
+    const app = mount({ enabled, params: { page: "conversation", topicId: "old", messageId: "reply", archived: "1" } });
+    const tree = app.render();
+    const chat = find(tree, (node) => node.type === "Conversation");
+    assert.equal(chat.props.id, "old");
+    assert.equal(chat.props.targetMessageId, "reply");
+    assert.equal(find(tree, (node) => node.type === "TopicList"), undefined);
+  }
 });
