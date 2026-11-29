@@ -3,7 +3,7 @@ const { readFileSync } = require("node:fs");
 const test = require("node:test");
 const ts = require("typescript");
 
-function mount(file, name, props, speech, reduceMotion = true) {
+function mount(file, name, props, speech, reduceMotion = true, platform = "ios") {
   const values = [], effects = [], feedback = [], alerts = [];
   const dimensions = { width: 390, height: 844 };
   let cursor = 0;
@@ -31,7 +31,7 @@ function mount(file, name, props, speech, reduceMotion = true) {
       case "react-native": return {
         ActivityIndicator: "ActivityIndicator", FlatList: "FlatList", Image: "Image", Modal: "Modal", Pressable: "Pressable",
         Text: "Text", View: "View", ScrollView: "ScrollView", KeyboardAvoidingView: "KeyboardAvoidingView", RefreshControl: "RefreshControl",
-        StyleSheet: { create: (styles) => styles, hairlineWidth: 1 }, Platform: { OS: "ios" },
+        StyleSheet: { create: (styles) => styles, hairlineWidth: 1 }, Platform: { OS: platform },
         Keyboard: { dismiss() {} }, useWindowDimensions: () => dimensions,
       };
       case "react-native-reanimated": return { default: { View: "Animated.View" } };
@@ -135,7 +135,7 @@ test("底部选择框的返回、标题和关闭共用顶栏，忙碌时保留�
   assert.equal(closed, 1);
 });
 
-function conversation(enqueue, draft = "测试消息", { messages = [], workspace = {}, speech, reduceMotion, ...props } = {}) {
+function conversation(enqueue, draft = "测试消息", { messages = [], workspace = {}, speech, reduceMotion, platform, ...props } = {}) {
   return mount("conversation", "Conversation", {
     id: "topic", topic: { status: "ready" }, draft, attachments: [], session: {},
     workspace: { ready: true, network: "online", connector_online: true, reasoning_supported: true, profiles: [], pending: [],
@@ -143,7 +143,7 @@ function conversation(enqueue, draft = "测试消息", { messages = [], workspac
     onDraftChange() {}, onAttachmentsChange() {},
     renderHeader: (subtitle) => ({ type: "PageHeader", props: { subtitle } }),
     ...props,
-  }, speech, reduceMotion);
+  }, speech, reduceMotion, platform);
 }
 
 test("模型设置绑定当前会话的档案，两个选择器返回后仍在模型设置", () => {
@@ -227,14 +227,16 @@ test("会话顶栏显示本会话实际思考强度，兼容旧服务和未确�
   assert.ok(draft.props.accessibilityLabel.includes("思考强度 跟随配置档案"));
 });
 
-test("顶栏状态遵循状态栏、电量和运行指示偏好", () => {
-  const screen = (displaySettings) => conversation(async () => {}, "", {
-    messages: [{ role: "user", status: "streaming", submission_id: "running" }], workspace: { displaySettings },
+test("顶栏保留运行指示，已保存的电量偏好只在网页版显示", () => {
+  const screen = (platform, displaySettings) => conversation(async () => {}, "", {
+    platform, messages: [{ role: "user", status: "streaming", submission_id: "running" }], workspace: { displaySettings },
   }).render();
-  assert.ok(!headerStatus(screen({ statusbar: false, battery: true, indicator: "emoji" })));
-  const status = headerStatus(screen({ battery: true, indicator: "emoji" }));
-  assert.ok(find(status, (node) => node.type === "BatteryLabel"));
-  assert.ok(find(status, (node) => node.props.children === "⏳"));
+  for (const platform of ["ios", "android", "web"]) {
+    assert.ok(!headerStatus(screen(platform, { statusbar: false, battery: true, indicator: "emoji" })));
+    const status = headerStatus(screen(platform, { battery: true, indicator: "emoji" }));
+    assert.equal(Boolean(find(status, (node) => node.type === "BatteryLabel")), platform === "web");
+    assert.ok(find(status, (node) => node.props.children === "⏳"));
+  }
 });
 
 test("输入栏上方的图片草稿显示 100 × 100 缩略图，可单独移除并保留其他附件", () => {

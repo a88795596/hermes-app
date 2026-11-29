@@ -18,7 +18,6 @@
         "com.apple.developer.usernotifications.time-sensitive": true
       },
       "infoPlist": {
-        "UIApplicationSupportsIndirectInputEvents": true,
         "CFBundleDevelopmentRegion": "zh-Hans",
         "ITSAppUsesNonExemptEncryption": false,
         "UISupportedInterfaceOrientations": [
@@ -43,7 +42,6 @@
       "favicon": "./assets/images/hermes-favicon.png"
     },
     "plugins": [
-      "./plugins/with-chat-pointer-events",
       "expo-router",
       ["expo-screen-orientation", { "initialOrientation": "PORTRAIT_UP" }],
       ["@hot-updater/expo", { "channel": "preview" }],
@@ -67,7 +65,6 @@
       "reactCompiler": true
     },
     "extra": {
-      "chatPointerEvents": true,
       "eas": {
         "projectId": "45ab06a1-0174-4304-933d-2582320d950f"
       }

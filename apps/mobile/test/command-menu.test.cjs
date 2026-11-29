@@ -159,6 +159,23 @@ test("离线命令面板仅列出本机可执行项，时间戳可选、远端�
   assert.deepEqual(screen.selected, ["/history"]);
 });
 
+test("手机命令面板将浏览器专用命令置底，即使服务器将其标记为可用", async () => {
+  const browserCommands = ["mouse", "battery", "copy", "paste"];
+  const screen = mountCommands(async () => [...browserCommands, "version"].map((name) => command(name)), true, true);
+  screen.render({ clientAvailable: (name) => !browserCommands.includes(name) });
+  await flush();
+  const menu = list(screen.render()).props;
+  const disabled = menu.data.slice(-browserCommands.length);
+  assert.deepEqual(disabled.map((entry) => entry.name), browserCommands);
+  for (const entry of disabled) {
+    const row = menu.renderItem({ item: entry });
+    assert.equal(row.props.disabled, true);
+    assert.match(row.props.accessibilityHint, /网页|浏览器/);
+    row.props.onPress();
+  }
+  assert.deepEqual(screen.selected, []);
+});
+
 test("带参数命令展开输入，参数保留原文，取消及空参数执行均不改写目录", async () => {
   const title = command("title", { args_hint: "[name]" });
   const screen = mountCommands(async () => [title]);

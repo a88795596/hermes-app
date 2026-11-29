@@ -298,7 +298,7 @@ function Commands({ call, path, connected, reasoningSupported, clientAvailable, 
   const [args, setArgs] = useState("");
   const [fastGlobal, setFastGlobal] = useState(false);
   const query = search.trim().toLowerCase();
-  const commands = connected ? serverCommands : clientAvailable && appCommandCatalog([], clientAvailable, false, Platform.OS !== "web")
+  const commands = connected ? serverCommands : clientAvailable && appCommandCatalog([], clientAvailable, false)
     .filter((entry) => entry.supported && runsOnDevice("/" + entry.name))
     .map((entry) => entry.name === "topic" ? { ...entry, subcommands: ["list", "id"] } : entry);
 
@@ -314,7 +314,7 @@ function Commands({ call, path, connected, reasoningSupported, clientAvailable, 
     if (!connected) return;
     const request = new AbortController();
     void call<NativeCommand[]>(path + "/commands", { signal: request.signal }).then((items) => {
-      if (!request.signal.aborted) setCommands(clientAvailable ? appCommandCatalog(items, clientAvailable, reasoningSupported, Platform.OS !== "web") : items);
+      if (!request.signal.aborted) setCommands(clientAvailable ? appCommandCatalog(items, clientAvailable, reasoningSupported) : items);
     }, (failure: unknown) => {
       if (!request.signal.aborted) setError(failure instanceof Error ? failure.message : "无法加载原生命令目录。");
     });

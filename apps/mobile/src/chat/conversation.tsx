@@ -79,7 +79,7 @@ function ConversationStatus({ status, reasoningLabel, battery, busyMark }: {
         </Text>}
       </View>
       {busyMark && <Text style={labelStyle}>{busyMark}</Text>}
-      {battery && <BatteryLabel />}
+      {Platform.OS === "web" && battery && <BatteryLabel />}
     </View>
   );
 }
@@ -311,8 +311,6 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
     return { width: imagesOnly ? Math.min(messageWidth, sentImageSize + 2 * outgoingBubblePadding) : messageWidth };
   }
   const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
-  const scrollTop = useRef(0);
-  const mouseDrag = useRef<{ pointer: number; from: number; offset: number } | undefined>(undefined);
   const pinned = useRef(!targetMessageId);
   const focusTarget = useRef(Boolean(targetMessageId));
   const messageOffsets = useRef(new Map<string, { rowTop: number; bubbleTop: number }>());
@@ -330,8 +328,6 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
   }
   const controls = workspace.detail?.controls ?? [];
   const display = workspace.displaySettings ?? {};
-  const nativeMouse = active && Platform.OS !== "web" && (display.mouse === "buttons" || display.mouse === "all");
-  useEffect(() => { mouseDrag.current = undefined; }, [nativeMouse, id]);
   const { entries, unplaced } = transcriptOrder(messages, controls, userSubmissions);
   const lastEntry = entries.at(-1);
   const startsPendingGroup = !lastEntry || "control_id" in lastEntry || lastEntry.role !== "user";
@@ -424,30 +420,6 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
   return (
     <ScrollView
       ref={scroll}
-      onPointerDownCapture={nativeMouse ? (event) => {
-        const { pointerType, button, pointerId, clientY } = event.nativeEvent;
-        if (pointerType !== "mouse" || button !== 1) return;
-        mouseDrag.current = { pointer: pointerId, from: clientY, offset: scrollTop.current };
-        const element = event.currentTarget as unknown as { setPointerCapture?: (id: number) => void };
-        element.setPointerCapture?.(pointerId);
-        stopFollowing();
-        event.stopPropagation();
-      } : undefined}
-      onPointerMoveCapture={nativeMouse ? (event) => {
-        const { pointerId, pointerType, buttons, clientY } = event.nativeEvent;
-        const drag = mouseDrag.current;
-        if (!drag || drag.pointer !== pointerId || pointerType !== "mouse") return;
-        if (!(buttons & 4)) { mouseDrag.current = undefined; return; }
-        const y = Math.max(0, drag.offset + drag.from - clientY);
-        scroll.current?.scrollTo({ y, animated: false });
-        event.stopPropagation();
-      } : undefined}
-      onPointerUpCapture={nativeMouse ? (event) => {
-        if (mouseDrag.current?.pointer === event.nativeEvent.pointerId) mouseDrag.current = undefined;
-      } : undefined}
-      onPointerCancelCapture={nativeMouse ? (event) => {
-        if (mouseDrag.current?.pointer === event.nativeEvent.pointerId) mouseDrag.current = undefined;
-      } : undefined}
       contentContainerStyle={[chat.column, chat.transcript, display.density && { gap: 3 }, minHeight !== undefined && { minHeight }]}
       keyboardShouldPersistTaps="handled"
       refreshControl={
@@ -473,7 +445,6 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
       onScrollBeginDrag={stopFollowing}
       {...(Platform.OS === "web" && { onWheel: stopFollowing, onTouchMove: stopFollowing })}
       onScroll={({ nativeEvent: { contentSize, layoutMeasurement, contentOffset } }) => {
-        scrollTop.current = contentOffset.y;
         const anchor = submissionAnchor.current;
         if (!focusTarget.current && !anchor?.following) {
           const aboveSentMessage = anchor?.lastScroll && contentOffset.y < anchor.lastScroll.y - 1;

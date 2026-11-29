@@ -25,7 +25,7 @@ const commonHeaders = {
 // 双平台必须共用适配器，CLI 才能在一次事务中发布两端。
 const database = standaloneRepository({ baseUrl: `${baseUrl}/admin`, commonHeaders });
 const storage = standaloneStorage({ baseUrl: `${baseUrl}/storage`, protocol: "hermes-ota", commonHeaders });
-const nativeSources = ["app.json", "app.config.js", "eas.json", "plugins/with-chat-pointer-events.js", "modules/speech-recognition/index.ts",
+const nativeSources = ["app.json", "app.config.js", "eas.json", "modules/speech-recognition/index.ts",
   "modules/speech-recognition/expo-module.config.json", "../../scripts/setup-speech-recognition.py"];
 
 export default defineConfig((options) => {

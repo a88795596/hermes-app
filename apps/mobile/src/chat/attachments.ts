@@ -53,11 +53,12 @@ export async function pickAttachments(kind: "image" | "file", current: Attachmen
   return next;
 }
 
-function readBase64(file: Blob): Promise<string> {
+export function readBase64(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result).split(",", 2)[1] ?? "");
     reader.onerror = () => reject(new Error("无法读取所选附件。"));
+    reader.onabort = () => reject(new Error("已取消读取附件。"));
     reader.readAsDataURL(file);
   });
 }

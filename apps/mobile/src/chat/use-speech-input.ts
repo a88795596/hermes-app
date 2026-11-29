@@ -2,7 +2,10 @@ import { randomUUID } from "expo-crypto";
 import { useFocusEffect } from "expo-router";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AppState, Platform } from "react-native";
-import SpeechRecognition, { refreshSpeechAvailability, type SpeechState } from "../../modules/speech-recognition";
+import SpeechRecognition, * as speechModule from "../../modules/speech-recognition";
+import type { SpeechState } from "../../modules/speech-recognition";
+
+const refreshSpeechAvailability = (speechModule as { refreshSpeechAvailability?: () => Promise<boolean> }).refreshSpeechAvailability;
 
 type Recording = {
   id: string;

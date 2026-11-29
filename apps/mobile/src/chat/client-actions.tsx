@@ -1,46 +1,25 @@
-import { requireOptionalNativeModule } from "expo";
 import { useEffect, useRef, useState } from "react";
-import { Platform, ScrollView, Text } from "react-native";
-import { MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_TOTAL_BYTES, type AttachmentUpload, type Message, type Topic } from "@hermes-mobile/protocol";
+import { ScrollView, Text } from "react-native";
+import type { AttachmentUpload, Message, Topic } from "@hermes-mobile/protocol";
 import { Action, Field, useTheme } from "../ui/theme";
 import { ComposerSheet, PickerRow } from "./composer-menu";
-import { chatExport, exportScope, matchingTopics, messageTime, type DisplaySettings } from "./client-commands";
+import { chatExport, clientUnavailableReason, exportScope, matchingTopics, messageTime, type DisplaySettings } from "./client-commands";
+import { browserDevice } from "./browser-device";
 import { saveChatFile } from "./load-attachment";
 
 export function deviceCommandAvailable(name: string) {
-  if (name === "mouse") {
-    if (Platform.OS === "web") return typeof window !== "undefined" && window.matchMedia?.("(any-pointer: fine)").matches === true;
-    if (Platform.OS !== "ios" && Platform.OS !== "android") return false;
-    // Read the configuration embedded in the installed binary, including for OTA and development builds.
-    const manifest = requireOptionalNativeModule<{ manifest?: string | { extra?: { chatPointerEvents?: boolean } } }>("ExponentConstants")?.manifest;
-    try { return (typeof manifest === "string" ? JSON.parse(manifest) : manifest)?.extra?.chatPointerEvents === true; }
-    catch { return false; }
-  }
-  if (Platform.OS !== "web") {
-    if (name === "battery") return requireOptionalNativeModule<{ isSupported: boolean }>("ExpoBattery")?.isSupported === true;
-    if (name === "copy" || name === "paste") return !!requireOptionalNativeModule("ExpoClipboard");
-    return true;
-  }
-  if (name === "battery") return typeof navigator !== "undefined" && ("getBattery" in navigator || "battery" in navigator);
-  if (name === "copy") return typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function";
-  if (name === "paste") return typeof navigator !== "undefined" && typeof navigator.clipboard?.read === "function";
+  if (name === "mouse" || name === "battery" || name === "copy" || name === "paste") return browserDevice?.available(name) ?? false;
   return true;
+}
+
+function requireBrowserCommand(name: string) {
+  if (!browserDevice?.available(name)) throw new Error(clientUnavailableReason(name));
+  return browserDevice;
 }
 
 export function BatteryLabel() {
   const [level, setLevel] = useState(-1);
-  useEffect(() => {
-    if (!deviceCommandAvailable("battery")) return;
-    let active = true;
-    let subscription: { remove: () => void } | undefined;
-    void import("expo-battery").then(async (battery) => {
-      if (!active) return;
-      subscription = battery.addBatteryLevelListener(({ batteryLevel }) => setLevel(batteryLevel));
-      const initial = await battery.getBatteryLevelAsync();
-      if (active) setLevel(initial);
-    }).catch(() => { if (active) setLevel(-1); });
-    return () => { active = false; subscription?.remove(); };
-  }, []);
+  useEffect(() => browserDevice?.observeBattery(setLevel), []);
   const { colors, styles } = useTheme();
   if (level < 0 || !Number.isFinite(level)) return null;
   const label = Math.round(level * 100) + "%";
@@ -53,37 +32,17 @@ export async function copyResponse(messages: Message[], args: string) {
   if (args && !/^[1-9]\d*$/u.test(args)) throw new Error("请输入从 1 开始的回复序号。");
   const item = args ? replies[Number(args) - 1] : replies.findLast((reply) => reply.text.trim());
   if (!item?.text.trim()) throw new Error("没有可复制的助手回复。");
-  const clipboard = await import("expo-clipboard");
-  if (!await clipboard.setStringAsync(item.text)) throw new Error("系统未允许写入剪贴板。");
+  await requireBrowserCommand("copy").writeText(item.text);
   return "已复制助手回复。";
 }
 
 export async function clipboardAttachment(attachments: AttachmentUpload[]): Promise<AttachmentUpload> {
-  if (attachments.length >= MAX_ATTACHMENTS) throw new Error("已达到单条消息的附件数量上限。");
-  const clipboard = await import("expo-clipboard");
-  const image = await clipboard.getImageAsync({ format: "png" });
-  if (!image) throw new Error("剪贴板中没有图片。");
-  const prefix = /^data:image\/(png|jpeg|gif|webp);base64,/iu.exec(image.data);
-  if (!prefix) throw new Error("剪贴板图片格式无效。");
-  const format = prefix[1].toLowerCase();
-  const content_base64 = image.data.slice(prefix[0].length);
-  const size = (content_base64.length / 4) * 3 - (content_base64.endsWith("==") ? 2 : content_base64.endsWith("=") ? 1 : 0);
-  if (!size || !Number.isInteger(size) || size > MAX_ATTACHMENT_BYTES || attachments.reduce((sum, item) => sum + item.size, size) > MAX_ATTACHMENT_TOTAL_BYTES) {
-    throw new Error("剪贴板图片为空或超过消息附件大小限制。");
-  }
-  return { name: "剪贴板图片." + format, mime: "image/" + format, size, content_base64 };
+  return requireBrowserCommand("paste").pasteImage(attachments);
 }
 
 export async function changeDisplay(name: string, args: string, current: DisplaySettings, save: (next: DisplaySettings) => Promise<void>) {
   if (name === "mouse") {
-    if (Platform.OS !== "web") {
-      const enabled = current.mouse === "buttons" || current.mouse === "all";
-      if (args === "status") return "鼠标中键拖动已" + (enabled ? "开启" : "关闭") + "。滚轮由系统控制。";
-      if (!["", "on", "off", "toggle", "buttons", "button", "click"].includes(args)) throw new Error("请选择 on、off、toggle 或 status。滚轮由系统控制。");
-      const next = !args || args === "toggle" ? !enabled : args !== "off";
-      await save({ ...current, mouse: next ? "buttons" : "off" });
-      return "鼠标中键拖动已" + (next ? "开启" : "关闭") + "。滚轮由系统控制。";
-    }
+    requireBrowserCommand("mouse");
     if (args === "status") return "聊天窗口鼠标模式：" + (current.mouse ?? "浏览器默认");
     const aliases: Record<string, DisplaySettings["mouse"]> = { on: "all", all: "all", any: "all", full: "all", off: "off",
       wheel: "wheel", scroll: "wheel", click: "buttons", button: "buttons", buttons: "buttons" };
@@ -104,12 +63,13 @@ export async function changeDisplay(name: string, args: string, current: Display
     return "已更改回复指示样式。";
   }
   if (name !== "density" && name !== "statusbar" && name !== "focus" && name !== "timestamps" && name !== "battery") throw new Error("未知显示设置。");
+  const battery = name === "battery" ? requireBrowserCommand("battery") : undefined;
   const label = { density: "紧凑排列", statusbar: "会话状态栏", focus: "专注阅读", timestamps: "消息时间", battery: "设备电量" }[name];
   const before = current[name] ?? (name === "statusbar");
   if (args === "status") return label + (before ? "已开启。" : "已关闭。");
   if (!["on", "off", "", "toggle"].includes(args)) throw new Error("请选择 on、off 或 status。");
   const enabled = args === "" || args === "toggle" ? !before : args === "on";
-  if (name === "battery" && enabled && await (await import("expo-battery")).getBatteryLevelAsync() < 0) throw new Error("当前设备未提供电量读数。");
+  if (battery && enabled && await battery.getLevel() < 0) throw new Error("当前设备未提供电量读数。");
   await save({ ...current, [name]: enabled, ...(name === "battery" && enabled && { statusbar: true }) });
   return label + (enabled ? "已开启。" : "已关闭。");
 }

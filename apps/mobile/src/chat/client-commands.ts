@@ -44,7 +44,7 @@ export function clientCatalogEntry(entry: NativeCommand, available: (name: strin
   return { ...entry, description, supported: true, args_hint, subcommands, unavailable_reason: undefined };
 }
 
-export function appCommandCatalog(server: NativeCommand[], available: (name: string) => boolean, reasoningSupported: boolean, nativeMouse = false) {
+export function appCommandCatalog(server: NativeCommand[], available: (name: string) => boolean, reasoningSupported: boolean) {
   const entries = server.map((entry) => clientCatalogEntry(entry, available));
   const used = new Set(server.flatMap((entry) => [entry.name, ...entry.aliases]));
   for (const name of Object.keys(definitions)) {
@@ -65,20 +65,18 @@ export function appCommandCatalog(server: NativeCommand[], available: (name: str
   for (const [name, description] of Object.entries(controls)) {
     if (!used.has(name)) entries.push({ name, description, category: "App", aliases: [], supported: false });
   }
-  return entries.map((entry) => nativeMouse && entry.name === "mouse" ? {
-    ...entry, description: "外接鼠标中键拖动", args_hint: "[on|off|toggle|status]", subcommands: ["on", "off", "toggle", "status"],
-  } : entry);
+  return entries;
 }
 
 export function clientUnavailableReason(name: string) {
   const reasons: Record<string, string> = {
     login: "当前连接未提供 Nous 登录。",
     wake: "前台语音唤醒需要设备离线识别，网页版需具备可用的中英文离线语音包之一。",
-    mouse: "需要支持外接鼠标指针事件的 App 版本，或连接鼠标、触控板的网页版。",
-    battery: "此设备或浏览器未提供电量读数。",
-    paste: "需要设备剪贴板图片读取和连接器附件支持。",
+    mouse: "请在连接鼠标或触控板的网页版使用。",
+    battery: "请在支持读取电量的浏览器中使用。",
+    paste: "需要支持读取剪贴板图片的浏览器和支持附件的连接器。",
     image: "当前连接器未提供图片附件功能。",
-    copy: "当前设备或浏览器未提供剪贴板写入。",
+    copy: "请在支持写入剪贴板的浏览器中使用。",
   };
   return reasons[name] ?? "当前设备或会话暂时无法执行此命令。";
 }

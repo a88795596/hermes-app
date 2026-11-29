@@ -3,7 +3,7 @@ const { readFileSync } = require("node:fs");
 const test = require("node:test");
 const ts = require("typescript");
 
-function mount(props) {
+function mount(props, platform = "ios") {
   const values = [], effects = [], calls = [];
   let cursor = 0;
   let submissions = 0;
@@ -33,7 +33,7 @@ function mount(props) {
       case "react-native": return {
         ActivityIndicator: "ActivityIndicator", Pressable: "Pressable", Text: "Text", View: "View", ScrollView: "ScrollView",
         KeyboardAvoidingView: "KeyboardAvoidingView", RefreshControl: "RefreshControl",
-        StyleSheet: { create: (styles) => styles, hairlineWidth: 1 }, Platform: { OS: "ios" },
+        StyleSheet: { create: (styles) => styles, hairlineWidth: 1 }, Platform: { OS: platform },
         Keyboard: { dismiss() {} }, useWindowDimensions: () => ({ width: 390 }),
       };
       case "react-native-reanimated": return { default: { View: "Animated.View" } };
@@ -96,32 +96,19 @@ const scrollEvent = (y, contentHeight = 1600, viewportHeight = 600) => ({
   nativeEvent: { contentSize: { height: contentHeight }, layoutMeasurement: { height: viewportHeight }, contentOffset: { y } },
 });
 
-test("原生会话只捕获外接鼠标中键拖动，保持触摸、笔、左键与系统滚轮原状", () => {
-  const input = props();
-  input.workspace.displaySettings = { mouse: "buttons" };
-  const app = mount(input);
-  const scroll = transcript(app.render()).props;
-  scroll.onScroll(scrollEvent(200));
-  const before = app.calls.length;
-  const captured = [];
-  const pointer = (pointerType, button, clientY, buttons) => ({
-    nativeEvent: { pointerType, button, buttons, pointerId: 12, clientY }, stopPropagation() {},
-    currentTarget: { setPointerCapture: (id) => captured.push(id) },
-  });
-  for (const type of ["touch", "pen"]) scroll.onPointerDownCapture(pointer(type, 1, 50, 4));
-  scroll.onPointerDownCapture(pointer("mouse", 0, 50, 1));
-  scroll.onPointerMoveCapture(pointer("mouse", -1, 20, 1));
-  assert.deepEqual(captured, []);
-  assert.equal(app.calls.length, before);
-  scroll.onPointerDownCapture(pointer("mouse", 1, 50, 4));
-  scroll.onPointerMoveCapture(pointer("mouse", -1, 25, 4));
-  assert.deepEqual(captured, [12]);
-  assert.deepEqual(app.calls.at(-1), { kind: "message", y: 225, animated: false });
-  scroll.onPointerCancelCapture(pointer("mouse", 1, 25, 0));
-  scroll.onPointerMoveCapture(pointer("mouse", -1, 10, 4));
-  assert.equal(app.calls.length, before + 1);
-  input.workspace.displaySettings.mouse = "off";
-  assert.equal(transcript(app.render()).props.onPointerDownCapture, undefined);
+test("已保存的鼠标模式不会接管 iOS 和 Android 会话的指针事件", () => {
+  for (const platform of ["ios", "android"]) {
+    const input = props();
+    input.workspace.displaySettings = { mouse: "buttons" };
+    const app = mount(input, platform);
+    for (const mode of ["buttons", "all"]) {
+      input.workspace.displaySettings.mouse = mode;
+      const scroll = transcript(app.render()).props;
+      for (const handler of ["onPointerDownCapture", "onPointerMoveCapture", "onPointerUpCapture", "onPointerCancelCapture", "onWheel"])
+        assert.equal(scroll[handler], undefined);
+      assert.equal(typeof scroll.onScrollBeginDrag, "function");
+    }
+  }
 });
 function props(overrides = {}) {
   return { id: "topic", topic: { status: "ready" }, draft: "下一条", attachments: [], session: {},

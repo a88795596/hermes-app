@@ -171,13 +171,19 @@ Hermes 投递文件和消息时，`hermes_mobile:<session-id>` 会发送到指�
 
 打开聊天的「命令」菜单可查看当前连接能执行的命令。可用命令在前，不可用项在末尾显示原因，搜索后也按此顺序排列。Canonical 会话沿用官方 Web 和桌面客户端的网关接口。例如，`/compress --preview` 先预览压缩，`/undo 2` 撤回最近两轮上下文并将能还原的文本放回输入框，`/retry` 重新提交上一轮纯文本输入。`/new`（`/reset`）在原话题内重置 Hermes 上下文，App 保留已显示的消息。更新 BFF、Connector 和 App 后生效。[官方 Web 聊天命令](https://github.com/NousResearch/hermes-agent/blob/3b421578588243f920886e6fe79a6faa87ea026e/ui-tui/src/app/createSlashHandler.ts) · [官方桌面客户端会话命令](https://github.com/NousResearch/hermes-agent/blob/3b421578588243f920886e6fe79a6faa87ea026e/apps/desktop/src/app/session/hooks/use-prompt-actions/slash-session-commands.ts)
 
-按 Hermes 0.23.1 的内置目录统计，启用新版投递插件和控制台，且设备能力齐备时，新建 Canonical 会话在 iOS、Android 和 Web 均有 108 个可用顶层命令。旧 HTTP Runs 会话的目录共 90 项，其中 51 项可用。别名、子命令和自定义技能不单独计数。
+按 Hermes 0.23.1 的内置目录统计，启用新版投递插件和控制台且设备能力齐备时，可用顶层命令数量如下。别名、子命令和自定义技能不单独计数。
+
+| 会话类型 | iOS 和 Android App | 网页版 |
+| --- | --- | --- |
+| Canonical | 104 / 108 | 108 / 108 |
+| 旧 HTTP Runs | 47 / 90 | 51 / 90 |
 
 - `/branch` 在新话题接续当前会话。`/rewind` 按轮次浏览历史，`/rewind 2` 将第 2 轮带入编辑框，发送修改后的命令时才回退。`/rewind fork 2` 在另一个话题编辑该轮输入。
 - `/bg` 和 `/btw` 的结果回到发起话题。`/queue list` 显示排队项，菜单根据每条消息的网关权限提供编辑、取消或转交操作。`/journey` 浏览和编辑学习记录，`/worktree` 可查看、创建和切换当前会话的 Git 工作树。
 - `/update check` 查看主机升级条件。官方控制台允许更新的 Git 安装可在控制台所属档案用 `/update apply` 核对目标版本，确认后通过 `/update status` 查询结果。容器由主机更新。
 - `/handoff` 显示当前档案可接续的目标平台。通过 Hermes Mobile Delivery，或允许消息投递的 Canonical 网关，可向已设置的默认频道发出请求。`/handoff telegram` 向该频道发出接续请求，管理员在目标平台运行消息中的 `/resume --cross-room` 命令后完成切换。安装新版移动投递插件后，`/sethome` 将当前话题设为默认投递目标，`/sethome inbox` 恢复收件箱。
-- `/save` 将当前 App 话题已加载的消息和附件信息导出到设备。`/login` 通过所选档案的 Nous 设备码登录，依赖控制台管理连接。`/wake` 的前台唤醒、`/mouse`、`/battery` 和剪贴板命令按设备能力显示。在 iOS 和 Android 上，`/mouse` 控制外接鼠标中键拖动，滚轮由系统管理。现有安装需重新构建以启用原生鼠标、剪贴板和电量功能。
+- `/save` 将当前 App 话题已加载的消息和附件信息导出到设备。`/login` 通过所选档案的 Nous 设备码登录，依赖控制台管理连接。`/wake` 使用设备已有的离线语音识别。
+- `/copy`、`/paste`、`/battery` 和 `/mouse` 仅在浏览器提供相应能力时可用。在 iOS 和 Android App 中，这四项列在命令菜单底部。
 
 `/goal`、`/plan`、`/learn` 等命令可让 Hermes 发起后续回合。App 聊天中显示这次调用的文字，连接器将 Hermes 生成的完整指令交给同一会话。
 
