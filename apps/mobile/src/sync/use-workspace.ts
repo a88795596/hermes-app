@@ -33,6 +33,11 @@ export interface Pending {
 const emptyDirectory: Directory = { profiles: [], topics: [], inbox: [] };
 const topicKey = (id: string) => `topic:${id}`;
 const recentKey = (id: string) => `recent-topic:${id}`;
+const statusKey = (id: string) => `topic-status:${id}`;
+interface CachedTopicStatus {
+  reasoningSetting?: Topic["reasoning_status"] | ReasoningEffort;
+  status: Omit<SessionStatus, "activity">;
+}
 async function savedStreamDetail(cache: Cache, id: string) {
   const detail = await cache.get<TopicDetail>(recentKey(id)) ?? await cache.get<TopicDetail>(topicKey(id));
   return detail && boundedDetail(detail);
@@ -74,8 +79,9 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
   const detail = topicId ? topicDetails[topicId] : undefined;
   const currentTopic = detail?.topic ?? directory.topics.find((topic) => topic.topic_id === topicId);
   const reasoningSetting = currentTopic?.reasoning_status ?? currentTopic?.reasoning_effort;
-  const [statusReading, setStatusReading] = useState<{
-    topicId: string; streamingIds: string; reasoningSetting: typeof reasoningSetting; status: SessionStatus;
+  const [statusByTopic, setStatusByTopic] = useState<Record<string, CachedTopicStatus>>({});
+  const [liveActivity, setLiveActivity] = useState<{
+    topicId: string; streamingIds: string; activity: SessionStatus["activity"];
   }>();
   const [pending, setPending] = useState<Pending[]>([]);
   const [foreground, setForeground] = useState(AppState.currentState !== "background");
@@ -250,27 +256,48 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
     }
   }, [endSession, session]);
 
+  const cachedStatus = topicId && !sessionEnded ? statusByTopic[topicId] : undefined;
   useEffect(() => {
-    if (!cache || !foreground || !remoteId || sessionEnded || network === "offline" || !directory.connector_online) {
-      setStatusReading(undefined);
-      return;
-    }
+    if (!cache || !topicId || sessionEnded || cachedStatus) return;
+    let cancelled = false;
+    void cache.get<CachedTopicStatus>(statusKey(topicId)).then((saved) => {
+      if (!cancelled && saved) {
+        setStatusByTopic((current) => current[topicId] ? current : { ...current, [topicId]: saved });
+      }
+    }).catch(() => { /* 顶栏仍可从在线查询恢复。 */ });
+    return () => { cancelled = true; };
+  }, [cache, cachedStatus, topicId, sessionEnded]);
+
+  const pollingTopicId = foreground && !sessionEnded && network !== "offline" && directory.connector_online ? remoteId : null;
+  useEffect(() => {
+    setLiveActivity((current) => current?.topicId === pollingTopicId ? current : undefined);
+    if (!cache || !pollingTopicId) return;
+    const db = cache;
     const abort = new AbortController();
-    const id = remoteId;
+    const id = pollingTopicId;
+    let lastSaved: string | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function poll() {
       try {
-        const status = await call<SessionStatus>(`/topics/${id}/status`, { signal: abort.signal });
-        if (!abort.signal.aborted) setStatusReading({ topicId: id, streamingIds, reasoningSetting, status });
+        const { activity, ...status } = await call<SessionStatus>(`/topics/${id}/status`, { signal: abort.signal });
+        if (abort.signal.aborted || revoked.current) return;
+        setLiveActivity({ topicId: id, streamingIds, activity });
+        const reading = { reasoningSetting, status };
+        const serialized = JSON.stringify(reading);
+        if (serialized !== lastSaved) {
+          setStatusByTopic((current) => ({ ...current, [id]: reading }));
+          await db.set(statusKey(id), reading);
+          lastSaved = serialized;
+        }
       } catch {
-        // 查询失败不等于任务完成，保留本次前台会话最后确认的状态。
+        // 保留最后确认的状态，下一次轮询会重试。
       } finally {
         if (!abort.signal.aborted) timer = setTimeout(poll, 3000);
       }
     }
     void poll();
     return () => { abort.abort(); clearTimeout(timer); };
-  }, [cache, call, directory.connector_online, foreground, network, reasoningSetting, remoteId, sessionEnded, streamingIds]);
+  }, [cache, call, pollingTopicId, reasoningSetting, streamingIds]);
 
   const createTopic = useCallback((id: string, profileId: string, signal?: AbortSignal) => call<Topic>("/topics", {
     method: "POST", body: { request_id: id, profile_id: profileId }, signal,
@@ -404,8 +431,9 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
         if (!active.current || revoked.current || notificationSignal?.aborted) return;
         if (failure instanceof ApiError && failure.status === 404) {
           setFullDetails((current) => { const next = { ...current }; delete next[id]; return next; });
+          setStatusByTopic((current) => { const next = { ...current }; delete next[id]; return next; });
           updateHistory(id, undefined);
-          await Promise.all([cache.remove(topicKey(id)), cache.remove(recentKey(id))]).catch(() => {});
+          await Promise.all([cache.remove(topicKey(id)), cache.remove(recentKey(id)), cache.remove(statusKey(id))]).catch(() => {});
         }
         if (visibleTopic.current === id) {
           if (!isPermanentApiFailure(failure)) syncNeedsRetry.current = true;
@@ -811,11 +839,13 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
     }
   }
 
-  let sessionStatus = foreground && statusReading?.topicId === topicId ? statusReading : undefined;
-  if (sessionStatus?.status.reasoning_effort && sessionStatus.reasoningSetting !== reasoningSetting) {
-    // The previous poll predates the setting change. Its model and context are still useful.
-    sessionStatus = { ...sessionStatus, status: { ...sessionStatus.status, reasoning_effort: undefined } };
-  }
+  const activity = liveActivity && liveActivity.topicId === pollingTopicId && (!streamingIds || liveActivity.streamingIds === streamingIds)
+    ? liveActivity.activity : undefined;
+  const sessionStatus = topicId && cachedStatus ? { topicId, status: {
+    ...cachedStatus.status,
+    activity: activity ?? "unknown",
+    ...(currentTopic && cachedStatus.reasoningSetting !== reasoningSetting && { reasoning_effort: undefined }),
+  } } : undefined;
   return {
     ...directory,
     infiniteFlow,
@@ -837,7 +867,7 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
     readFullTopic,
     detail: detail?.topic.topic_id === topicId ? detail : undefined,
     sessionStatus,
-    activity: !streamingIds || sessionStatus?.streamingIds === streamingIds ? sessionStatus?.status.activity : undefined,
+    activity,
     pending,
     network,
     live,

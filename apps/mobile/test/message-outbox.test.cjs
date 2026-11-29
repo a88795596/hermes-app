@@ -620,6 +620,50 @@ test("模型和上下文跟随当前会话，切换期间和后续刷新均不�
   assert.deepEqual(app.current.sessionStatus?.status, next);
 });
 
+test("从设置或其他会话返回时立即恢复各自的顶栏，运行状态等实时查询确认", async (t) => {
+  const first = { activity: "running", model: "model-a", reasoning_effort: "high", context_usage: { used: 80, max: 100 } };
+  const other = { activity: "idle", model: "model-b", reasoning_effort: "none", context_usage: { used: 2, max: 20 } };
+  let read = (id) => id === "topic" ? first : other;
+  const app = await workspace(memoryCache(), () => {}, [], { status: (id) => read(id) });
+  t.after(app.close);
+  assert.deepEqual(app.current.sessionStatus?.status, first);
+  await app.selectTopic("other");
+  assert.deepEqual(app.current.sessionStatus?.status, other);
+
+  await app.selectTopic(null);
+  assert.equal(app.current.sessionStatus, undefined);
+  read = () => { throw new Error("暂时无法连接"); };
+  await app.selectTopic("topic");
+  assert.deepEqual(app.current.sessionStatus?.status, { ...first, activity: "unknown" });
+  assert.equal(app.current.activity, undefined);
+
+  let reply;
+  read = () => new Promise((resolve) => { reply = resolve; });
+  await app.selectTopic("other");
+  assert.deepEqual(app.current.sessionStatus?.status, { ...other, activity: "unknown" });
+  assert.equal(app.current.activity, undefined);
+  const fresh = { activity: "idle", model: "replacement", reasoning_effort: "low" };
+  reply(fresh);
+  await app.settle();
+  assert.deepEqual(app.current.sessionStatus?.status, fresh);
+  assert.equal(app.current.activity, "idle");
+});
+
+test("重新打开应用时从本机缓存恢复当前会话顶栏，旧运行状态不会恢复", async (t) => {
+  const cache = memoryCache();
+  const first = { model: "saved-model", reasoning_effort: "xhigh", context_usage: { used: 12, max: 80, estimated: true } };
+  const app = await workspace(cache, () => {}, [], { status: () => ({ ...first, activity: "running" }) });
+  assert.equal(app.current.activity, "running");
+  app.close();
+
+  const reopened = await workspace(cache, () => {}, [], { status: () => { throw new Error("offline"); } });
+  t.after(reopened.close);
+  assert.deepEqual(reopened.current.sessionStatus?.status, { ...first, activity: "unknown" });
+  assert.equal(reopened.current.activity, undefined);
+  await reopened.selectTopic("unvisited");
+  assert.equal(reopened.current.sessionStatus, undefined);
+});
+
 test("临时查询失败不把仍在工作的会话判为空闲，后续权威状态可恢复", async (t) => {
   let fail = false, activity = "running";
   const app = await workspace(memoryCache(), () => {}, [], { status: async () => {
