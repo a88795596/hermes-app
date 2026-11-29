@@ -291,6 +291,7 @@ type TranscriptProps = {
   workspace: ReturnType<typeof useWorkspace>;
   session: Session;
   targetMessageId?: string;
+  infiniteHistory?: boolean;
   active?: boolean;
   ref?: Ref<TranscriptHandle>;
   onOpenLink: (url: string) => void;
@@ -300,7 +301,7 @@ type TranscriptProps = {
 };
 
 export function ConversationTranscript({ id, topic, newProfileId, workspace, session, targetMessageId,
-  active = true, ref, onOpenLink: openLink, onError: setError, onRecover: recoverStream, recovering }: TranscriptProps) {
+  infiniteHistory = false, active = true, ref, onOpenLink: openLink, onError: setError, onRecover: recoverStream, recovering }: TranscriptProps) {
   const { colors, styles, dark } = useTheme();
   const reduced = useReduceMotion();
   const { width } = useWindowDimensions();
@@ -318,7 +319,16 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
   const scrollSizes = useRef({ viewportHeight: 0, contentHeight: 0 });
   const [anchorSpace, setAnchorSpace] = useState<{ submissionId: string; targetMessageId?: string; minHeight: number }>();
   const [refreshing, setRefreshing] = useState(false);
-  const messages = workspace.detail?.messages ?? [];
+  const history = infiniteHistory ? workspace.historyByTopic[id] : undefined;
+  const canRefresh = !infiniteHistory || !workspace.detail || !!workspace.error || !!workspace.storageError;
+  const recent = workspace.detail?.messages ?? [];
+  const messages = history?.messages.length
+    ? [...new Map([...history.messages, ...recent].map((message) => [message.message_id, message])).values()]
+    : recent;
+  const historyRequest = useRef<string>(undefined);
+  const historyGesture = useRef<"idle" | "scrolling" | "paging">("idle");
+  const scrollY = useRef(0);
+  const webAnchor = useRef<{ list: HTMLElement; row: HTMLElement; top: number; contentY: number; settled: boolean }>(undefined);
   const userSubmissions = new Map<string, Message>();
   const replied = new Set<string>();
   for (const message of messages) {
@@ -387,21 +397,72 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
       (submissionId && submissionId === submissionAnchor.current?.submissionId)) keepScrollPosition();
   }
 
-  function stopFollowing() {
+  const stopFollowing = useCallback(() => {
     focusTarget.current = false;
     pinned.current = false;
     if (submissionAnchor.current) submissionAnchor.current.following = false;
+  }, []);
+
+  const beginScroll = useCallback(() => {
+    if (webAnchor.current?.settled) webAnchor.current = undefined;
+    stopFollowing();
+    historyGesture.current = "scrolling";
+  }, [stopFollowing]);
+
+  function loadOlder() {
+    if (!active || !history?.hasMore || history.loading || historyRequest.current === id) return;
+    historyGesture.current = "paging";
+    historyRequest.current = id;
+    stopFollowing();
+    // The native scroll view anchors its visible child. On web, measure the same row
+    // before and after a prepend, including when newer messages arrive concurrently.
+    const list: unknown = Platform.OS === "web" && scroll.current?.getScrollableNode?.();
+    if (typeof HTMLElement !== "undefined" && list instanceof HTMLElement) {
+      const top = list.getBoundingClientRect().top;
+      const rows = list.querySelectorAll<HTMLElement>("[id^='transcript-message-']");
+      const row = Array.from(rows).find((node) => node.getBoundingClientRect().bottom > top);
+      if (row) {
+        const offset = row.getBoundingClientRect().top - top;
+        webAnchor.current = { list, row, top: offset, contentY: list.scrollTop + offset, settled: false };
+      }
+    }
+    void workspace.loadOlderHistory(id).finally(() => {
+      if (historyRequest.current === id) historyRequest.current = undefined;
+    });
   }
+
+  function maintainWebAnchor() {
+    const anchor = webAnchor.current;
+    if (!anchor || !anchor.list.contains(anchor.row)) return;
+    const offset = anchor.row.getBoundingClientRect().top - anchor.list.getBoundingClientRect().top;
+    const contentY = anchor.list.scrollTop + offset;
+    if (Math.abs(contentY - anchor.contentY) < 0.5) {
+      anchor.top = offset;
+      return;
+    }
+    anchor.list.scrollTop += offset - anchor.top;
+    anchor.contentY = contentY;
+  }
+
+  useEffect(() => {
+    if (webAnchor.current && !history?.loading) {
+      maintainWebAnchor();
+      webAnchor.current.settled = true;
+    }
+  }, [history?.messages, history?.loading]);
 
   useEffect(() => {
     if (!active || Platform.OS !== "web" || !display.mouse) return;
     // React Native types the platform-dependent node as a numeric native handle.
     const element: unknown = scroll.current?.getScrollableNode();
-    if (typeof HTMLElement !== "undefined" && element instanceof HTMLElement) return bindChatMouse(element, display.mouse, stopFollowing);
-  }, [active, display.mouse]);
+    if (typeof HTMLElement !== "undefined" && element instanceof HTMLElement) return bindChatMouse(element, display.mouse, beginScroll);
+  }, [active, display.mouse, beginScroll]);
 
   useEffect(() => {
     submissionAnchor.current = undefined;
+    webAnchor.current = undefined;
+    historyGesture.current = "idle";
+    scrollY.current = 0;
     focusTarget.current = Boolean(targetMessageId);
     pinned.current = !targetMessageId;
     const y = targetMessageId ? messageOffsets.current.get(targetMessageId)?.rowTop : undefined;
@@ -411,6 +472,8 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
 
   useImperativeHandle(ref, () => ({ focusSubmission(topicId, submissionId) {
     if (topicId !== id) return;
+    webAnchor.current = undefined;
+    historyGesture.current = "idle";
     focusTarget.current = false;
     pinned.current = false;
     submissionAnchor.current = { submissionId, following: true };
@@ -422,11 +485,14 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
       ref={scroll}
       contentContainerStyle={[chat.column, chat.transcript, display.density && { gap: 3 }, minHeight !== undefined && { minHeight }]}
       keyboardShouldPersistTaps="handled"
+      maintainVisibleContentPosition={infiniteHistory && Platform.OS !== "web" ? { minIndexForVisible: 1 } : undefined}
       refreshControl={
         <RefreshControl
+          enabled={canRefresh || history?.hasMore === true}
           refreshing={refreshing}
           onRefresh={async () => {
-            if (refreshing) return;
+            if (history?.hasMore) { loadOlder(); return; }
+            if (!canRefresh || refreshing) return;
             setRefreshing(true);
             try { await workspace.refresh(); } finally { setRefreshing(false); }
           }}
@@ -436,23 +502,34 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
       }
       onContentSizeChange={(_width, height) => {
         scrollSizes.current.contentHeight = height;
+        maintainWebAnchor();
         keepScrollPosition();
       }}
       onLayout={({ nativeEvent }) => {
         scrollSizes.current.viewportHeight = nativeEvent.layout.height;
         keepScrollPosition();
       }}
-      onScrollBeginDrag={stopFollowing}
-      {...(Platform.OS === "web" && { onWheel: stopFollowing, onTouchMove: stopFollowing })}
+      onScrollBeginDrag={beginScroll}
+      {...(Platform.OS === "web" && { onWheel: beginScroll, onTouchMove: beginScroll })}
       onScroll={({ nativeEvent: { contentSize, layoutMeasurement, contentOffset } }) => {
+        const towardsHistory = contentOffset.y < scrollY.current;
+        scrollY.current = contentOffset.y;
+        if (webAnchor.current) maintainWebAnchor();
         const anchor = submissionAnchor.current;
         if (!focusTarget.current && !anchor?.following) {
           const aboveSentMessage = anchor?.lastScroll && contentOffset.y < anchor.lastScroll.y - 1;
-          pinned.current = !aboveSentMessage && contentSize.height - layoutMeasurement.height - contentOffset.y < 100;
+          pinned.current = historyGesture.current !== "paging" && !aboveSentMessage
+            && contentSize.height - layoutMeasurement.height - contentOffset.y < 100;
         }
+        if (historyGesture.current === "scrolling" && towardsHistory && contentOffset.y <= 100 && !history?.error) loadOlder();
       }}
       scrollEventThrottle={32}
     >
+      {infiniteHistory && <View collapsable={false} style={chat.historyHeader}>
+        {history?.error && <Notice>{history.error}</Notice>}
+        {history?.hasMore && <Action compact title={history.loading ? "正在加载…" : history.error ? "重试加载历史消息" : "加载更早消息"}
+          disabled={!active || history.loading} onPress={loadOlder} />}
+      </View>}
       {workspace.error && <Notice>{workspace.error}</Notice>}
       {workspace.storageError && <Notice>{workspace.storageError}</Notice>}
       {topic?.status === "creating" && (
@@ -494,7 +571,7 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
         const previous = entries[index - 1];
         const startGroup = !previous || "control_id" in previous || previous.role !== message.role;
         return (
-          <View key={message.message_id}
+          <View key={message.message_id} nativeID={infiniteHistory && Platform.OS === "web" ? `transcript-message-${message.message_id}` : undefined}
             onLayout={({ nativeEvent }) => recordMessageLayout(message.message_id, nativeEvent.layout.y,
               outgoing ? message.submission_id : undefined, startGroup ? messageGroupSpacing : 0)}
             style={chat.messageGroup}>
@@ -806,13 +883,20 @@ export function Conversation({
       setClientPanel({ name: "topic", args: "" });
     } else if (name === "prompt") {
       setClientPanel({ name, args: args || (draft.trim() === raw.trim() ? "" : draft) });
-    } else if (name === "history" || ((!args) && (name === "save" || name === "skin" || name === "indicator"))) {
+    } else if (name === "history") {
+      const snapshot = workspace.detail?.history_cursor
+        ? { topicId: id, messages: (await workspace.readFullTopic(id)).messages } : undefined;
+      setClientPanel({ name, args, snapshot });
+    } else if (!args && (name === "save" || name === "skin" || name === "indicator")) {
       setClientPanel({ name, args });
     } else if (name === "save") {
       if (!workspace.detail || workspace.detail.topic.topic_id !== id) throw new Error("请等聊天记录加载完成后导出。");
-      setCommandNotice(await exportChat(workspace.detail.messages, workspace.detail.topic.title, args));
-    } else if (name === "copy") setCommandNotice(await copyResponse(workspace.detail?.messages ?? [], args));
-    else if (name === "paste") {
+      const detail = workspace.detail.history_cursor ? await workspace.readFullTopic(id) : workspace.detail;
+      setCommandNotice(await exportChat(detail.messages, detail.topic.title, args));
+    } else if (name === "copy") {
+      const topicMessages = workspace.detail?.history_cursor ? (await workspace.readFullTopic(id)).messages : messages;
+      setCommandNotice(await copyResponse(topicMessages, args));
+    } else if (name === "paste") {
       if (attachmentsBlocked) throw new Error("当前连接器不支持图片附件。");
       onAttachmentsChange([...attachments, await clipboardAttachment(attachments)]);
     } else if (name === "image") {
@@ -968,7 +1052,8 @@ export function Conversation({
           onSkill={selectSkill} />
       )}
       {clientPanel && <ClientCommandPanel key={clientPanel.name + ":" + clientPanel.args} panel={clientPanel} topic={topic}
-        messages={messages} topics={workspace.topics} profile={profileId} display={workspace.displaySettings ?? {}}
+        messages={clientPanel.name === "history" && clientPanel.snapshot?.topicId === id ? clientPanel.snapshot.messages : messages}
+        topics={workspace.topics} profile={profileId} display={workspace.displaySettings ?? {}}
         canCreateTopic={canControl} onClose={() => setClientPanel(undefined)} onSelectTopic={(next) => { setClientPanel(undefined); onOpenTopic?.(next); }}
         onPrompt={(value) => { setClientPanel(undefined); onDraftChange(value); }}
         onSubmitPrompt={async (value) => {
@@ -1130,6 +1215,7 @@ export function Conversation({
 const chat = StyleSheet.create({
   column: { width: "100%", maxWidth: 768, alignSelf: "center", paddingHorizontal: transcriptGutter },
   transcript: { flexGrow: 1, paddingTop: transcriptTopPadding, paddingBottom: 24, gap: 12 },
+  historyHeader: { alignItems: "center" },
   empty: { flex: 1, justifyContent: "center", alignItems: "center", gap: 8, paddingBottom: 32 },
   emptyTitle: { textAlign: "center", fontSize: 24, lineHeight: 32, fontWeight: "700", marginTop: 8 },
   emptyDescription: { textAlign: "center", fontSize: 16, lineHeight: 23 },

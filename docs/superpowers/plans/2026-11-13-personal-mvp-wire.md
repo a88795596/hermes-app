@@ -19,6 +19,8 @@
 | GET /topics | `Topic[]` 按 `updated_at` 倒序。默认仅返回未归档话题，`?include_archived=true` 返回全部。 |
 | POST /topics | `{request_id,profile_id,title?}` → `Topic`，幂等 202。省略标题时先显示首条消息的预览，再同步 Hermes 原生标题。 |
 | GET /topics/:id | `{topic:Topic,messages:Message[],controls:Control[]}` |
+| GET /topics/:id?recent=1 | 无限会话流首屏。返回当前话题最近 40 条消息、控制请求和 `history_cursor`。游标为 `null` 表示已到最早记录。 |
+| GET /topics/:id/history?before=… | 用上次响应的游标取当前话题更早的最多 40 条消息。返回 `{messages,next_cursor}`，每页从旧到新排列。到达本话题第一条消息时，`next_cursor` 为 `null`。 |
 | PUT /topics/:id/archive | `{archived:boolean}` → `Topic`。重复设置同一状态安全，保留原会话和消息。 |
 | POST /topics/:id/submissions | `{submission_id,text,attachments?:{name,mime,size,content_base64}[]}` → `Message` 用户气泡，幂等 202。有附件时可传空正文。 |
 | POST /topics/:id/interrupt | `{request_id,submission_id}` → `{status:"accepted"}`，幂等 202 |

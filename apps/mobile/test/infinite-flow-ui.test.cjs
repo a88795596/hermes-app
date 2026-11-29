@@ -251,6 +251,8 @@ test("仅消息区分页，各页按 Profile 绑定数据，落页后更换顶�
   assert.equal(pager.type, "ProfilePager");
   assert.equal(pager.props.profileId, "daily");
   const [daily, research] = pager.props.children;
+  assert.equal(daily.props.children.props.infiniteHistory, true);
+  assert.equal(research.props.children.props.infiniteHistory, true);
   assert.deepEqual(daily.props.children.props.workspace.detail.messages, ["日常消息"]);
   assert.deepEqual(research.props.children.props.workspace.detail.messages, ["研究消息"]);
   assert.equal(daily.props.children.props.ref, "scroll-ref");

@@ -77,11 +77,14 @@ async function workspace(cache, submit, messages = [], options = {}) {
         addEventListener: (_event, listener) => { changeAppState = listener; return { remove() {} }; } } };
       if (name === "../db/cache") return { openCache: async () => cache };
       if (name === "expo-crypto") return { randomUUID: require("node:crypto").randomUUID };
-      if (name === "../profiles/selection") {
+      if (name === "../profiles/selection" || name === "./stream-history") {
         const selection = {};
-        new Function("exports", ts.transpileModule(readFileSync(require.resolve("../src/profiles/selection.ts"), "utf8"), {
+        new Function("exports", "require", ts.transpileModule(readFileSync(require.resolve(name === "./stream-history" ? "../src/sync/stream-history.ts" : "../src/profiles/selection.ts"), "utf8"), {
           compilerOptions: { module: ts.ModuleKind.CommonJS },
-        }).outputText)(selection);
+        }).outputText)(selection, (dependency) => {
+          assert.equal(dependency, "@hermes-mobile/protocol");
+          return { TOPIC_HISTORY_PAGE_SIZE: 40 };
+        });
         return selection;
       }
       if (name === "./api") return { ApiError, request };
@@ -129,8 +132,8 @@ function streamServer() {
         if (!topics.has(id)) topics.set(id, { topic_id: id, profile_id: options.body.profile_id, status: "ready", title: "新会话" });
         return topics.get(id);
       }
-      const id = path.match(/^\/topics\/([^/]+)$/)?.[1];
-      if (id && topics.has(id)) return { topic: topics.get(id), messages: [], controls: [] };
+      const id = path.match(/^\/topics\/([^/?]+)(?:\?recent=1)?$/)?.[1];
+      if (id && topics.has(id)) return { topic: topics.get(id), messages: [], controls: [], ...(path.endsWith("?recent=1") && { history_cursor: null }) };
       const archivedId = path.match(/^\/topics\/([^/]+)\/archive$/)?.[1];
       if (archivedId && topics.has(archivedId)) {
         topics.get(archivedId).archived = options.body.archived;
@@ -236,6 +239,144 @@ test("相邻页不展示归档或其他 Profile 的会话", async (t) => {
   }
 });
 
+test("持续会话逐页读取历史，刷新和重复滑动保留连续、无重复的消息", async (t) => {
+  const cache = memoryCache(), server = streamServer();
+  const daily = { ...topic, topic_id: "daily-stream", profile_id: "daily" };
+  server.topics.set(daily.topic_id, daily);
+  await cache.set("infinite-topic:daily", daily.topic_id);
+  await cache.set("infinite-flow", true);
+  const makeMessage = (n) => ({ message_id: "msg-" + n, role: "user", status: "final", text: String(n) });
+  let head = [3, 4, 5], before = "older:3", offline = false, resolveFirst;
+  const requests = [];
+  const request = async (path, options) => {
+    if (path === "/topics/daily-stream?recent=1") {
+      if (offline) throw new Error("离线");
+      return { topic: daily, controls: [], messages: head.map(makeMessage), history_cursor: before };
+    }
+    if (path.startsWith("/topics/daily-stream/history?")) {
+      const cursor = new URL(path, session.origin).searchParams.get("before");
+      requests.push(cursor);
+      if (offline) throw new Error("离线");
+      if (cursor === "older:3") return new Promise((resolve) => { resolveFirst = resolve; });
+      if (cursor === "older:8") return { messages: [5, 6, 7].map(makeMessage), next_cursor: "older:5" };
+      if (cursor === "older:20") return { messages: [17, 18, 19].map(makeMessage), next_cursor: "older:17" };
+      assert.equal(cursor, "older:1");
+      return { messages: [makeMessage(0)], next_cursor: null };
+    }
+    return server.request(path, options);
+  };
+  const mount = () => workspace(cache, request, [], server.options);
+  const app = await mount();
+  t.after(app.close);
+  const id = daily.topic_id;
+  const values = () => [...app.current.historyByTopic[id].messages, ...app.current.detail.messages].map((row) => Number(row.text));
+  assert.deepEqual(values(), [3, 4, 5]);
+  const first = app.current.loadOlderHistory(id);
+  await app.current.loadOlderHistory(id);
+  assert.deepEqual(requests, ["older:3"]);
+  head = [4, 5, 6];
+  before = "older:4";
+  await app.current.refresh();
+  await app.settle();
+  assert.deepEqual(values(), [3, 4, 5, 6]);
+  resolveFirst({ messages: [1, 2].map(makeMessage), next_cursor: "older:1" });
+  await first;
+  await app.settle();
+  assert.deepEqual(values(), [1, 2, 3, 4, 5, 6]);
+  offline = true;
+  await app.current.loadOlderHistory(id);
+  await app.settle();
+  assert.equal(app.current.historyByTopic[id].error, "离线");
+  offline = false;
+  await app.current.loadOlderHistory(id);
+  await app.settle();
+  assert.deepEqual(values(), [0, 1, 2, 3, 4, 5, 6]);
+  assert.equal(app.current.historyByTopic[id].hasMore, false);
+  await app.current.loadOlderHistory(id);
+  assert.deepEqual(requests, ["older:3", "older:1", "older:1"]);
+
+  head = [8, 9, 10];
+  before = "older:8";
+  await app.current.refresh();
+  await app.settle();
+  assert.deepEqual(values(), Array.from({ length: 11 }, (_, i) => i));
+  assert.equal(app.current.historyByTopic[id].hasMore, false);
+
+  // A large gap must expose its own cursor without chasing the backlog automatically.
+  head = [20, 21, 22];
+  before = "older:20";
+  await app.current.refresh();
+  await app.settle();
+  assert.deepEqual(values(), head);
+  assert.equal(app.current.historyByTopic[id].hasMore, true);
+  assert.deepEqual(requests.slice(3), ["older:8", "older:20"]);
+});
+
+test("历史分页缓存可离线重读，通知中的早期消息在最近一页刷新后仍可见", async (t) => {
+  const cache = memoryCache(), server = streamServer();
+  const daily = { ...topic, topic_id: "daily-stream", profile_id: "daily" };
+  server.topics.set(daily.topic_id, daily);
+  await cache.set("infinite-topic:daily", daily.topic_id);
+  await cache.set("infinite-flow", true);
+  const messages = ["one", "two", "three"].map((text) => ({ message_id: text, role: "assistant", status: "final", text }));
+  const full = { topic: daily, controls: [], messages };
+  let offline = false, fullReads = 0;
+  const request = async (path, options) => {
+    if (path === "/topics/daily-stream") fullReads++;
+    if (path.startsWith("/topics/daily-stream") && offline) throw new Error("离线");
+    if (path === "/topics/daily-stream") return full;
+    if (path === "/topics/daily-stream?recent=1") return { ...full, messages: messages.slice(-1), history_cursor: "three" };
+    if (path === "/topics/daily-stream/history?before=three") return { messages: messages.slice(0, 2), next_cursor: null };
+    return server.request(path, options);
+  };
+  const mount = () => workspace(cache, request, [], server.options);
+  const app = await mount();
+  const id = daily.topic_id;
+  await app.current.loadOlderHistory(id);
+  await app.settle();
+  assert.equal(await cache.get("topic:daily-stream"), undefined, "分页快照不冒充完整会话缓存");
+  app.close();
+  offline = true;
+  const restored = await mount();
+  t.after(restored.close);
+  await restored.current.loadOlderHistory(id);
+  await restored.settle();
+  assert.deepEqual(restored.current.historyByTopic[id].messages, messages.slice(0, 2));
+  assert.deepEqual((await restored.current.readFullTopic(id)).messages, messages);
+  assert.equal(fullReads, 0, "已读到开头时本地命令直接复用完整消息");
+  offline = false;
+  const signal = new AbortController().signal;
+  assert.deepEqual(await restored.current.readNotificationTopic(id, signal), full);
+  assert.equal(await restored.current.restoreNotificationStream(full), true);
+  await restored.current.refresh();
+  await restored.settle();
+  assert.deepEqual([...restored.current.historyByTopic[id].messages, ...restored.current.detail.messages], messages);
+  assert.equal(restored.current.historyByTopic[id].hasMore, false);
+});
+
+test("升级后离线打开旧版完整缓存，首次和每次上翻最多展示四十条", async (t) => {
+  const cache = memoryCache(), server = streamServer(), id = "daily-stream";
+  const daily = { ...topic, topic_id: id, profile_id: "daily" };
+  const rows = Array.from({ length: 85 }, (_, n) => ({ message_id: String(n), text: String(n), role: "user", status: "final" }));
+  server.topics.set(id, daily);
+  await cache.set("infinite-topic:daily", id);
+  await cache.set("infinite-flow", true);
+  await cache.set("topic:" + id, { topic: daily, controls: [], messages: rows });
+  const app = await workspace(cache, async (path, options) => {
+    if (path.startsWith("/topics/" + id)) throw new Error("离线");
+    return server.request(path, options);
+  }, [], server.options);
+  t.after(app.close);
+  assert.deepEqual(app.current.detail.messages, rows.slice(-40));
+  await app.current.loadOlderHistory(id);
+  await app.settle();
+  assert.deepEqual(app.current.historyByTopic[id].messages, rows.slice(5, 45));
+  await app.current.loadOlderHistory(id);
+  await app.settle();
+  assert.deepEqual([...app.current.historyByTopic[id].messages, ...app.current.detail.messages], rows);
+  assert.equal(app.current.historyByTopic[id].hasMore, false);
+});
+
 test("通知恢复未预载档案的持续会话，并在旧读取后保存完成的回复", async (t) => {
   const cache = memoryCache(), server = streamServer();
   const target = { topic_id: "work-stream", profile_id: "work", status: "ready", title: "工作记录" };
@@ -259,13 +400,13 @@ test("通知恢复未预载档案的持续会话，并在旧读取后保存完�
   finishEarlier(detail);
   await earlier;
   assert.deepEqual(await opening, completed);
-  assert.equal(await app.current.restoreNotificationStream(target), true);
+  assert.equal(await app.current.restoreNotificationStream(completed), true);
   await app.settle();
   assert.equal(app.current.streamTopics.work.id, target.topic_id);
   assert.deepEqual(app.current.topicDetails[target.topic_id], completed);
   assert.deepEqual(await cache.get("topic:work-stream"), completed);
-  assert.equal(await app.current.restoreNotificationStream({ ...target, topic_id: "older" }), false);
-  assert.equal(await app.current.restoreNotificationStream({ ...target, archived: true }), false);
+  assert.equal(await app.current.restoreNotificationStream({ ...completed, topic: { ...target, topic_id: "older" } }), false);
+  assert.equal(await app.current.restoreNotificationStream({ ...completed, topic: { ...target, archived: true } }), false);
   assert.equal(await cache.get("infinite-topic:work"), target.topic_id);
 });
 

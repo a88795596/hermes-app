@@ -84,7 +84,8 @@ export async function exportChat(messages: Message[], title: string, args: strin
   return await saveChatFile(filename, mime, chatExport(messages, title || "聊天记录", format)) ? "聊天记录已导出。" : undefined;
 }
 
-export type ClientPanel = { name: "sessions" | "history" | "prompt" | "save" | "topic" | "skin" | "indicator"; args: string };
+export type ClientPanel = { name: "history"; args: string; snapshot?: { topicId: string; messages: Message[] } }
+  | { name: "sessions" | "prompt" | "save" | "topic" | "skin" | "indicator"; args: string };
 
 export function ClientCommandPanel({ panel, messages, topics, profile, topic, display, canCreateTopic, onClose, onSelectTopic, onPrompt, onSubmitPrompt, onCommand }: {
   panel: ClientPanel; messages: Message[]; topics: Topic[]; profile?: string; topic?: Topic; display: DisplaySettings;

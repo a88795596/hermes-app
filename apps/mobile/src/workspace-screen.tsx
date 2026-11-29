@@ -438,7 +438,7 @@ function Workspace({ params }: { params: WorkspaceParams }) {
               return <View key={item.profile_id} style={styles.frame} collapsable={false}
                 pointerEvents={active ? "auto" : "none"} accessibilityElementsHidden={!active} aria-hidden={!active}
                 importantForAccessibility={active ? "auto" : "no-hide-descendants"}>
-                <ConversationTranscript {...props} ref={active ? props.ref : undefined} active={active}
+                <ConversationTranscript {...props} ref={active ? props.ref : undefined} active={active} infiniteHistory
                   id={stream?.id ?? ""} newProfileId={item.profile_id}
                   targetMessageId={stream?.id === params.topicId ? props.targetMessageId : undefined}
                   topic={detail?.topic ?? workspace.topics.find((topic) => topic.topic_id === stream?.id)}

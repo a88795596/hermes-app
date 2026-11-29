@@ -153,6 +153,14 @@ export interface TopicDetail {
   topic: Topic;
   messages: Message[];
   controls: Control[];
+  history_cursor?: string | null;
+}
+
+export const TOPIC_HISTORY_PAGE_SIZE = 40;
+
+export interface TopicHistoryPage {
+  messages: Message[];
+  next_cursor: string | null;
 }
 
 export type PushNotificationData =

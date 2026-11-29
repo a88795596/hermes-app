@@ -88,7 +88,7 @@ function SignedInWorkspace({ session, onSignOut, children }: {
         if (detail.topic.topic_id !== target.topic_id || !detail.messages.some((message) => message.message_id === target.message_id)) {
           throw new Error("找不到通知对应的消息。");
         }
-        const openStream = await restoreNotificationStream(detail.topic);
+        const openStream = await restoreNotificationStream(detail);
         if (!active || intent !== latest) return;
         setSection("topics");
         setProfileId(detail.topic.profile_id);

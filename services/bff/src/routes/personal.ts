@@ -9,7 +9,7 @@ import { registerBridge } from "../bridge.js";
 import { deliveryNotice } from "../connector-frame.js";
 import { applyInboxDelivery } from "../ingress.js";
 import { createTopic, findProfile, interrupt, requestModel, requestNativeCommand, requestReasoning, respond, setTopicArchived, submit } from "../mutations.js";
-import { detail, modelRequest, nativeCommandRequest, profileId, profiles, reasoningRequest, topicRow, topics } from "../projections.js";
+import { detail, modelRequest, nativeCommandRequest, profileId, profiles, reasoningRequest, topicHistory, topicRow, topics } from "../projections.js";
 import { registerProfilePreferences } from "../profile-preferences.js";
 import { registerPushRoutes } from "../push.js";
 import { receivedAttachmentReferences, registerReceivedAttachments } from "../received-attachments.js";
@@ -124,7 +124,16 @@ export function registerPersonalRoutes(api: FastifyInstance, store: Store, confi
     }
     return success(request, await topics(store, refs, include_archived === "true"));
   });
-  api.get(`${prefix}/topics/:id`, requireDevice, async (request) => success(request, await detail(store, pathId(request), refs)));
+  api.get(`${prefix}/topics/:id`, requireDevice, async (request) => {
+    const id = pathId(request);
+    const { recent } = record(request.query);
+    if (recent !== undefined && recent !== "1") invalid("recent 必须为 1。");
+    return success(request, await detail(store, id, refs, recent === "1"));
+  });
+  api.get(`${prefix}/topics/:id/history`, requireDevice, async (request) => {
+    const { before } = record(request.query);
+    return success(request, await topicHistory(store, pathId(request), refs, before));
+  });
   api.put(`${prefix}/topics/:id/archive`, requireDevice, async (request) => {
     const id = pathId(request);
     const { archived } = record(request.body, ["archived"]);

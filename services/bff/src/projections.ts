@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import type { Command, CommandResult, Control, Message, ModelRequest, NativeCommandRequest, Profile, ReasoningEffort, ReasoningRequest, Topic } from "@hermes-mobile/protocol";
+import { TOPIC_HISTORY_PAGE_SIZE } from "@hermes-mobile/protocol";
+import type { Command, CommandResult, Control, Message, ModelRequest, NativeCommandRequest, Profile, ReasoningEffort, ReasoningRequest, Topic, TopicDetail, TopicHistoryPage } from "@hermes-mobile/protocol";
 import type { Store } from "./store.js";
-import { missing } from "./validation.js";
+import { invalid, missing } from "./validation.js";
 
 interface TopicRow {
   id: string;
@@ -108,15 +109,48 @@ export async function nativeCommandRequest(store: Store, refs: Set<string>, topi
     error: row.result.error ?? "Hermes 无法确认命令的执行结果。" };
 }
 
-export function detail(store: Store, id: string, refs: Set<string>) {
+interface MessageRow {
+  created_at: Date | null;
+  data: Message & { reply_progress_at?: number };
+}
+
+function messageData({ created_at, data: { reply_progress_at, ...message } }: MessageRow): Message {
+  return { ...message, ...(created_at && { created_at: created_at.toISOString() }) };
+}
+
+async function messagePage(db: Pick<Store, "query">, id: string, before?: string): Promise<TopicHistoryPage> {
+  const params = before ? [id, TOPIC_HISTORY_PAGE_SIZE + 1, before] : [id, TOPIC_HISTORY_PAGE_SIZE + 1];
+  const { rows } = await db.query<MessageRow & { position: string }>(
+    `SELECT position, created_at, data FROM messages WHERE topic_id = $1
+     ${before ? "AND position < $3" : ""} ORDER BY position DESC LIMIT $2`, params);
+  const messages = rows.slice(0, TOPIC_HISTORY_PAGE_SIZE);
+  const next = rows.length > TOPIC_HISTORY_PAGE_SIZE
+    ? Buffer.from(`${id}:${messages[messages.length - 1].position}`).toString("base64url") : null;
+  return { messages: messages.reverse().map(messageData), next_cursor: next };
+}
+
+export function topicHistory(store: Store, id: string, refs: Set<string>, cursor: unknown): Promise<TopicHistoryPage> {
+  if (typeof cursor !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(cursor)) invalid("会话历史游标无效。");
+  const [topic, position, ...extra] = Buffer.from(cursor, "base64url").toString().split(":");
+  if (topic !== id || extra.length || !/^[1-9]\d{0,18}$/.test(position ?? "")
+    || BigInt(position) > 9223372036854775807n) invalid("会话历史游标无效。");
+  return store.transaction(async (db) => {
+    await topicRow(db, id, refs);
+    return messagePage(db, id, position);
+  });
+}
+
+export function detail(store: Store, id: string, refs: Set<string>, recent = false): Promise<TopicDetail> {
   return store.transaction(async (db) => {
     const row = await topicRow(db, id, refs);
-    // shortcut: 个人话题返回完整历史。需要支持长期会话时，改用游标分页。
-    const messages = await db.query<{ created_at: Date | null; data: Message & { reply_progress_at?: number } }>(
-      "SELECT created_at, data FROM messages WHERE topic_id = $1 ORDER BY position", [id]);
     const controls = await db.query<{ data: Control }>("SELECT data FROM controls WHERE topic_id = $1 ORDER BY position", [id]);
-    return { topic: topicData(row), messages: messages.rows.map(({ created_at, data: { reply_progress_at, ...message } }) =>
-      ({ ...message, ...(created_at && { created_at: created_at.toISOString() }) })),
-      controls: controls.rows.map(({ data }) => data) };
+    const base = { topic: topicData(row), controls: controls.rows.map(({ data }) => data) };
+    if (recent) {
+      const page = await messagePage(db, id);
+      return { ...base, messages: page.messages, history_cursor: page.next_cursor };
+    }
+    const messages = await db.query<MessageRow>(
+      "SELECT created_at, data FROM messages WHERE topic_id = $1 ORDER BY position", [id]);
+    return { ...base, messages: messages.rows.map(messageData) };
   });
 }

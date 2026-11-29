@@ -41,7 +41,7 @@ async function mount({ ready = true, canDismiss = true, initial, streamId,
     push: (route) => routes.push(["push", route]) };
   const workspace = { ready: true, network: "online", call, sessionEnded: false,
     readNotificationTopic: (id, signal) => call(`/topics/${id}`, { signal }),
-    restoreNotificationStream: async (target) => !target.archived && target.topic_id === streamId };
+    restoreNotificationStream: async ({ topic }) => !topic.archived && topic.topic_id === streamId };
   const alertApi = { alert: (...args) => alerts.push(args) };
   const exports = {};
   new Function("exports", "require", source)(exports, (name) => {

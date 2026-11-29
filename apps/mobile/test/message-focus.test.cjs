@@ -3,12 +3,12 @@ const { readFileSync } = require("node:fs");
 const test = require("node:test");
 const ts = require("typescript");
 
-function mount(props, platform = "ios") {
+function mount(props, platform = "ios", { infiniteHistory = false, webList } = {}) {
   const values = [], effects = [], calls = [];
   let cursor = 0;
   let submissions = 0;
   const exported = {};
-  const jsx = (type, props, key) => type?.name === "ConversationTranscript" ? type(props) : ({ type, props, key });
+  const jsx = (type, props, key) => type?.name === "ConversationTranscript" ? type({ ...props, infiniteHistory }) : ({ type, props, key });
   const source = ts.transpileModule(readFileSync(require.resolve("../src/chat/conversation.tsx"), "utf8"), {
     compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS },
   }).outputText;
@@ -50,7 +50,9 @@ function mount(props, platform = "ios") {
         Field: "Field", Icon: "Icon", Notice: "Notice",
       };
       case "./client-commands": return require("../src/chat/client-commands.ts");
-      case "./client-actions": return { ClientCommandPanel: "ClientCommandPanel", BatteryLabel: "BatteryLabel", deviceCommandAvailable: () => true };
+      case "./client-actions": return { ClientCommandPanel: "ClientCommandPanel", BatteryLabel: "BatteryLabel", deviceCommandAvailable: () => true,
+        copyResponse: async (messages, args) => calls.push({ kind: "copy", messages, args }),
+        exportChat: async (messages, title, args) => calls.push({ kind: "save", messages, title, args }) };
       case "./nous-login": return { NousLogin: "NousLogin" };
       case "./composer-menu": return { reasoningLabels: {} };
       case "./answer-markdown": return { AnswerMarkdown: "AnswerMarkdown" };
@@ -73,6 +75,7 @@ function mount(props, platform = "ios") {
     const tree = exported.Conversation(props);
     const transcript = find(tree, (node) => node.type === "ScrollView" && node.props.onContentSizeChange);
     transcript.props.ref.current = {
+      getScrollableNode: () => webList,
       scrollTo: (options) => calls.push({ kind: "message", ...options }),
       scrollToEnd: () => calls.push({ kind: "end" }),
     };
@@ -116,6 +119,29 @@ function props(overrides = {}) {
       profiles: [], pending: [], detail: { messages: [] }, enqueue: async () => {} },
     onDraftChange() {}, onAttachmentsChange() {}, ...overrides };
 }
+
+test("分页后的历史、导出和按序号复制命令仍可读取当前会话的完整消息", async () => {
+  const all = [reply("first"), reply("latest")];
+  for (const command of ["/history", "/save md", "/copy 1"]) {
+    const input = props({ draft: command });
+    const readIds = [];
+    const topic = { topic_id: input.id, title: "当前会话" };
+    input.workspace.detail = { topic, messages: all.slice(-1), history_cursor: "before" };
+    input.workspace.readFullTopic = async (id) => { readIds.push(id); return { topic, messages: all }; };
+    const screen = mount(input, "web");
+    find(screen.render(), (node) => node.props.accessibilityLabel === "发送").props.onPress();
+    await new Promise(setImmediate);
+    assert.deepEqual(readIds, [input.id]);
+    if (command === "/history") {
+      const panel = find(screen.render(), (node) => node.type === "ClientCommandPanel");
+      assert.deepEqual(panel.props.messages, all);
+    } else {
+      const { kind, messages, args } = screen.calls.at(-1);
+      assert.deepEqual(messages, all);
+      assert.deepEqual([kind, args], command.slice(1).split(" "));
+    }
+  }
+});
 
 test("审批按首次出现的位置与消息交错，追加提问、刷新和状态变化都不移动卡片", () => {
   const input = props();
@@ -318,4 +344,118 @@ test("发送定位随服务端气泡更新，回复增长和手动上滑时保�
   layout(message(tree, "accepted"), 990);
   list.props.onContentSizeChange(390, 2400);
   assert.deepEqual(screen.calls, [], "主动翻阅后不重新定位到发送气泡");
+});
+
+test("会话流由用户回翻触发下一页，同一次上滑只请求一次，读到开头后停在原会话", async () => {
+  const input = props();
+  input.workspace.detail.messages = [reply("latest")];
+  const history = { messages: [], hasMore: true, loading: false };
+  input.workspace.historyByTopic = { topic: history };
+  const requests = [];
+  let resolvePage;
+  input.workspace.loadOlderHistory = (id) => {
+    requests.push(id);
+    return new Promise((resolve) => { resolvePage = resolve; });
+  };
+  const app = mount(input, "android", { infiniteHistory: true });
+  let tree = app.render();
+  let list = transcript(tree).props;
+  assert.deepEqual(list.maintainVisibleContentPosition, { minIndexForVisible: 1 });
+  list.onScroll(scrollEvent(500));
+  list.onScroll(scrollEvent(70));
+  assert.deepEqual(requests, [], "初始化和程序滚动不会自动翻页");
+  list.onScrollBeginDrag();
+  list.onScroll(scrollEvent(60));
+  list.onScroll(scrollEvent(20, 640, 600));
+  app.calls.length = 0;
+  list.onContentSizeChange(390, 1900);
+  assert.deepEqual(app.calls, [], "短列表翻页期间也不能重新跳到底部");
+  await list.refreshControl.props.onRefresh();
+  assert.deepEqual(requests, ["topic"]);
+  resolvePage();
+  await new Promise(setImmediate);
+
+  history.messages = [reply("first"), { ...reply("latest"), text: "旧副本" }];
+  history.hasMore = false;
+  tree = app.render();
+  list = transcript(tree).props;
+  assert.ok(message(tree, "first"));
+  assert.ok(find(message(tree, "latest"), (node) => node.props.text === "latest"));
+  assert.equal(find(tree, (node) => node.props.text === "旧副本"), undefined);
+  assert.equal(find(tree, (node) => node.props.title === "加载更早消息"), undefined);
+  assert.equal(list.refreshControl.props.enabled, false);
+  app.calls.length = 0;
+  list.onScrollBeginDrag();
+  list.onScroll(scrollEvent(0));
+  list.onContentSizeChange(390, 2400);
+  await list.refreshControl.props.onRefresh();
+  assert.deepEqual(requests, ["topic"]);
+  assert.deepEqual(app.calls, []);
+});
+
+test("历史请求失败后保留原消息，可手动重试或在短列表中点按加载", async () => {
+  const input = props();
+  input.workspace.detail.messages = [reply("latest")];
+  const history = { messages: [], hasMore: true, loading: false };
+  input.workspace.historyByTopic = { topic: history };
+  let requests = 0;
+  input.workspace.loadOlderHistory = async () => { requests++; };
+  const app = mount(input, "ios", { infiniteHistory: true });
+  let tree = app.render();
+  find(tree, (node) => node.props.title === "加载更早消息").props.onPress();
+  await new Promise(setImmediate);
+  history.error = "网络中断";
+  tree = app.render();
+  assert.ok(message(tree, "latest"));
+  assert.ok(find(tree, (node) => node.type === "Notice" && node.props.children === "网络中断"));
+  const list = transcript(tree).props;
+  list.onScroll(scrollEvent(400));
+  list.onScrollBeginDrag();
+  list.onScroll(scrollEvent(0));
+  assert.equal(requests, 1, "错误状态不会持续自动重试");
+  find(tree, (node) => node.props.title === "重试加载历史消息").props.onPress();
+  assert.equal(requests, 2);
+});
+
+test("网页补入历史时保持第一条可见消息的位置，忽略同时追加到末尾的回复高度", (t) => {
+  class Element {}
+  const original = global.HTMLElement;
+  global.HTMLElement = Element;
+  t.after(() => { if (original) global.HTMLElement = original; else delete global.HTMLElement; });
+  const webList = new Element();
+  webList.scrollTop = 40;
+  webList.getBoundingClientRect = () => ({ top: 20 });
+  let rowContentY = 32;
+  const row = { getBoundingClientRect() {
+    const top = 20 + rowContentY - webList.scrollTop;
+    return { top, bottom: top + 80 };
+  } };
+  webList.querySelectorAll = () => [row];
+  webList.contains = (element) => element === row;
+  const input = props();
+  input.workspace.detail.messages = [reply("reading")];
+  input.workspace.historyByTopic = { topic: { messages: [], hasMore: true, loading: false } };
+  input.workspace.loadOlderHistory = async () => {};
+  const app = mount(input, "web", { infiniteHistory: true, webList });
+  const list = transcript(app.render()).props;
+  list.refreshControl.props.onRefresh();
+  rowContentY += 550;
+  list.onContentSizeChange(390, 2400);
+  assert.equal(webList.scrollTop, 590);
+  list.onContentSizeChange(390, 2500);
+  assert.equal(webList.scrollTop, 590);
+});
+
+test("会话流首次同步失败后可以下拉重试", async () => {
+  const input = props();
+  input.workspace.historyByTopic = {};
+  input.workspace.detail = undefined;
+  input.workspace.error = "连接已断开";
+  let refreshes = 0;
+  input.workspace.refresh = async () => { refreshes++; };
+  const app = mount(input, "ios", { infiniteHistory: true });
+  const refresh = transcript(app.render()).props.refreshControl.props;
+  assert.equal(refresh.enabled, true);
+  await refresh.onRefresh();
+  assert.equal(refreshes, 1);
 });
