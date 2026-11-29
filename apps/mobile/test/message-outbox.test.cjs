@@ -21,6 +21,7 @@ function memoryCache() {
     async get(key) { return structuredClone(values.get(key)); },
     async set(key, value) { values.set(key, structuredClone(value)); },
     async list(prefix) { return [...values].filter(([key]) => key.startsWith(prefix)).map(([, value]) => structuredClone(value)); },
+    async addToSet(prefix, members) { for (const member of members) values.set(prefix + member, member); },
     async remove(key) { values.delete(key); },
     async clear() { values.clear(); },
     async close() {},
@@ -48,6 +49,7 @@ async function workspace(cache, submit, messages = [], options = {}) {
       if (!same(values[slot]?.deps, deps)) values[slot] = { deps, callback };
       return values[slot].callback;
     },
+    useMemo: (compute) => compute(),
     useEffect(effect, deps) {
       const slot = cursor++;
       if (!same(values[slot], deps)) {
@@ -60,7 +62,7 @@ async function workspace(cache, submit, messages = [], options = {}) {
   const request = async (_origin, path, requestOptions = {}) => {
     if (path === "/profiles") return options.profiles ? options.profiles() : [];
     if (path === "/topics?include_archived=true") return options.topics ? options.topics() : [topic];
-    if (path === "/inbox") return [];
+    if (path === "/inbox") return options.inbox ? options.inbox() : [];
     if (path === "/status") return { connector_online: true };
     if (path === "/ws-tickets") return { ticket: "live-ticket" };
     const status = path.match(/^\/topics\/([^/]+)\/status$/);
@@ -118,6 +120,34 @@ async function workspace(cache, submit, messages = [], options = {}) {
 }
 
 const supplemental = { submission_id: "supplemental-id", topic_id: "topic", text: "加上预算", created_at: 1 };
+
+test("收件箱合并并发已读，刷新、离线重启和迟到的新消息保留正确数量", async (t) => {
+  const cache = memoryCache();
+  const items = [{ inbox_id: "one" }, { inbox_id: "two" }, { inbox_id: "three" }];
+  const options = { topicId: null, inbox: () => [...items] };
+  const app = await workspace(cache, assert.fail, [], options);
+  assert.deepEqual([...app.current.unreadInboxIds], ["one", "two", "three"]);
+
+  const write = cache.addToSet;
+  cache.addToSet = async () => { throw new Error("磁盘已满"); };
+  await assert.rejects(app.current.markInboxRead(["one"]), /磁盘已满/);
+  assert.equal(app.current.unreadInboxIds.size, 3);
+  cache.addToSet = write;
+
+  await Promise.all([app.current.markInboxRead(["one", "two"]), app.current.markInboxRead(["two", "push"])]);
+  items.push({ inbox_id: "push" }, { inbox_id: "new" });
+  await app.current.refresh();
+  await app.settle();
+  assert.deepEqual([...app.current.unreadInboxIds], ["three", "new"]);
+  app.close();
+
+  const restored = await workspace(cache, assert.fail, [], { ...options, inbox() { throw new Error("离线"); } });
+  t.after(restored.close);
+  assert.deepEqual([...restored.current.unreadInboxIds], ["three", "new"]);
+  await restored.current.markInboxRead(["three", "new"]);
+  await restored.settle();
+  assert.equal(restored.current.unreadInboxIds.size, 0);
+});
 
 function streamServer() {
   const topics = new Map(), creates = [];

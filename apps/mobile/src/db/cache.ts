@@ -5,6 +5,7 @@ import type { Session } from "../auth/session";
 export interface Cache {
   get<T>(key: string): Promise<T | undefined>;
   list<T>(prefix: string): Promise<T[]>;
+  addToSet(prefix: string, members: readonly string[]): Promise<void>;
   set(key: string, value: unknown): Promise<void>;
   remove(key: string): Promise<void>;
   clear(): Promise<void>;
@@ -36,6 +37,13 @@ export async function openCache(session: Session): Promise<Cache> {
         prefix,
       );
       return rows.map((row) => JSON.parse(row.value) as T);
+    },
+    async addToSet(prefix, members) {
+      await db.runAsync(
+        "INSERT OR IGNORE INTO cache (key, value) SELECT ? || value, json_quote(value) FROM json_each(?)",
+        prefix,
+        JSON.stringify(members),
+      );
     },
     async set(key, value) {
       await db.runAsync("INSERT OR REPLACE INTO cache (key, value) VALUES (?, ?)", key, JSON.stringify(value));

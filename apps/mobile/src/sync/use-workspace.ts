@@ -1,5 +1,5 @@
 import type { DisplaySettings } from "../chat/client-commands";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppState } from "react-native";
 import { randomUUID } from "expo-crypto";
 import type { AttachmentUpload, Control, InboxItem, Message, MobileNotice, ModelRequest, ModelSelectionRequest, NativeCommandRequest, Profile, ProfilePreferencesUpdate, ReasoningEffort, ReasoningRequest, SessionStatus, Topic, TopicDetail, TopicHistoryPage } from "@hermes-mobile/protocol";
@@ -31,6 +31,7 @@ export interface Pending {
 }
 
 const emptyDirectory: Directory = { profiles: [], topics: [], inbox: [] };
+const inboxReadPrefix = "inbox-read:";
 const topicKey = (id: string) => `topic:${id}`;
 const recentKey = (id: string) => `recent-topic:${id}`;
 const statusKey = (id: string) => `topic-status:${id}`;
@@ -50,6 +51,9 @@ const isPermanentApiFailure = (error: unknown): error is ApiError =>
 export function useWorkspace(session: Session, routedTopicId: string | null, localTopic: boolean, streamProfile?: { profileId?: string }) {
   const [cache, setCache] = useState<Cache>();
   const [directory, setDirectory] = useState(emptyDirectory);
+  const [readInboxIds, setReadInboxIds] = useState<ReadonlySet<string>>(new Set());
+  const unreadInboxIds = useMemo(() => new Set(directory.inbox.map((item) => item.inbox_id).filter((id) => !readInboxIds.has(id))),
+    [directory.inbox, readInboxIds]);
   const [infiniteFlow, updateInfiniteFlow] = useState(false);
   const [displaySettings, updateDisplaySettings] = useState<DisplaySettings>({});
   const [preferencesSaving, setPreferencesSaving] = useState(false);
@@ -108,7 +112,7 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
   const syncNeedsRetry = useRef(false);
   const revoked = useRef(false);
   const signingOut = useRef(false);
-  const enqueueWrites = useRef(0);
+  const messageWrites = useRef(0);
 
   useEffect(() => {
     active.current = true;
@@ -120,11 +124,12 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
         await db.close();
         return;
       }
-      const [ended, savedPending, savedInfiniteFlow, savedDisplay] = await Promise.all([
+      const [ended, savedPending, savedInfiniteFlow, savedDisplay, savedReadIds] = await Promise.all([
         db.get<boolean>("session-ended"),
         db.list<Pending>("pending:"),
         db.get<boolean>("infinite-flow"),
         db.get<DisplaySettings>("chat-display"),
+        db.list<string>(inboxReadPrefix),
       ]);
       if (ended) {
         revoked.current = true;
@@ -137,6 +142,7 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
       updateInfiniteFlow(savedInfiniteFlow === true);
       updateDisplaySettings(savedDisplay ?? {});
       setPending(savedPending);
+      setReadInboxIds(new Set(savedReadIds));
       setCache(db);
     }).catch((failure: unknown) => {
       if (!cancelled) setStorageError(failure instanceof Error ? failure.message : "无法访问本地历史记录。");
@@ -147,6 +153,19 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
       if (db) void db.close().catch(() => {});
     };
   }, [session]);
+
+  const markInboxRead = useCallback(async (ids: readonly string[]) => {
+    if (!cache || !active.current || revoked.current || signingOut.current) throw new Error("无法访问本地收件箱。");
+    messageWrites.current += 1;
+    try {
+      await cache.addToSet(inboxReadPrefix, ids);
+      if (active.current && !revoked.current) {
+        setReadInboxIds((current) => ids.every((id) => current.has(id)) ? current : new Set([...current, ...ids]));
+      }
+    } finally {
+      messageWrites.current -= 1;
+    }
+  }, [cache]);
 
   useEffect(() => { currentDirectory.current = directory; }, [directory]);
   useEffect(() => { visibleStream.current = streamTopic; }, [streamTopic]);
@@ -767,14 +786,14 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
 
   async function enqueue(item: Pending) {
     if (!cache || revoked.current || signingOut.current) throw new Error("无法访问本地历史记录。");
-    enqueueWrites.current += 1;
+    messageWrites.current += 1;
     try {
       await cache.set(pendingKey(item.submission_id), item);
       setPending((current) => [...current.filter((row) => row.submission_id !== item.submission_id), item]);
       if (outboxLoad.current) outboxNeedsRetry.current = true;
       void (outboxLoad.current ?? Promise.resolve()).then(flush);
     } finally {
-      enqueueWrites.current -= 1;
+      messageWrites.current -= 1;
     }
   }
 
@@ -786,7 +805,7 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
 
   async function finishSession(onSignOut: () => Promise<void>, discardIds: readonly string[] = []) {
     if (!cache) throw new Error("需要能够访问本地待发送的消息才能退出。");
-    if (signingOut.current || enqueueWrites.current || preferenceWrite.current || streamLoads.current.size) throw new Error("正在保存消息或设置，请稍后重试。");
+    if (signingOut.current || messageWrites.current || preferenceWrite.current || streamLoads.current.size) throw new Error("正在保存消息或设置，请稍后重试。");
     signingOut.current = true;
     try {
       const savedPending = await cache.list<Pending>("pending:");
@@ -848,6 +867,8 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
   } } : undefined;
   return {
     ...directory,
+    unreadInboxIds,
+    markInboxRead,
     infiniteFlow,
     displaySettings,
     setDisplaySettings: async (next: DisplaySettings) => {

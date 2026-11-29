@@ -55,7 +55,7 @@ const hooks = registerHooks({
     return { format: "commonjs", shortCircuit: true, source };
   },
 });
-const { InboxList, InboxDetail } = require("../src/inbox/inbox.tsx");
+const { InboxList, InboxDetail, InboxIcon, MarkInboxReadAction } = require("../src/inbox/inbox.tsx");
 hooks.deregister();
 
 process.env.TZ = "Asia/Shanghai";
@@ -66,8 +66,26 @@ const items = [
   { inbox_id: "latest", profile_id: "work", title: "最新报告", text: "完整报告内容".repeat(40), created_at: "2026-11-14T03:00:00Z" },
 ];
 const renderList = (props = {}) => renderToStaticMarkup(createElement(InboxList, {
-  items, profiles, ready: true, onProfile() {}, onOpen() {}, ...props,
+  items, profiles, ready: true, unreadIds: new Set(items.map((item) => item.inbox_id)), onProfile() {}, onOpen() {}, ...props,
 }));
+
+test("收件箱角标隐藏零值，大数量封顶；筛选后只标记当前可见的未读项", () => {
+  const badge = (count) => renderToStaticMarkup(createElement(InboxIcon, { count, color: "#86553B" }));
+  assert.doesNotMatch(badge(0), />0</);
+  assert.match(badge(7), />7</);
+  assert.match(badge(106), />99\+</);
+
+  const unreadIds = new Set(["latest", "early"]);
+  const html = renderList({ unreadIds });
+  assert.match(html, /aria-label="最新报告，工作，未读，/);
+  assert.doesNotMatch(html, /aria-label="昨天报告，工作，未读，/);
+  const reads = [];
+  const action = (profileId) => MarkInboxReadAction({ items, profileId, unreadIds, onMarkRead: (ids) => reads.push(ids) });
+  assert.equal(action("missing").props.disabled, true);
+  action("work").props.onPress();
+  action(undefined).props.onPress();
+  assert.deepEqual(reads, [["latest"], ["early", "latest"]]);
+});
 
 test("收件箱默认全部在最左，按会话时间分组并在组内从新到旧排列", (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-11-14T04:00:00Z") });

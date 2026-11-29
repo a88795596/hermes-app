@@ -9,7 +9,7 @@ import { Conversation, ConversationTranscript } from "./chat/conversation";
 import { AssistantStreamBorder } from "./chat/assistant-stream-border";
 import { ComposerSheet, PickerRow } from "./chat/composer-menu";
 import { TopicList, type TopicListHandle, type TopicListRow } from "./chat/topic-list";
-import { InboxDetail, InboxList } from "./inbox/inbox";
+import { InboxDetail, InboxIcon, InboxList, MarkInboxReadAction } from "./inbox/inbox";
 import { ManagementMenu, ManagementProfileSelector, ManagementScreen, type ManagementPage } from "./manage";
 import { Group, Row, Toggle } from "./manage/shared";
 import { enablePushNotifications, pushAvailable } from "./notifications";
@@ -97,6 +97,15 @@ function Workspace({ params }: { params: WorkspaceParams }) {
     ? { id: params.topicId, newProfileId: typeof params.newProfileId === "string" ? params.newProfileId : undefined }
     : infiniteHome && profile ? { id: workspace.streamTopic?.id ?? "", newProfileId: workspace.streamTopic?.profileId } : undefined;
   const inboxItem = params.page === "inbox-item" ? selectedInboxItem : undefined;
+  const inboxId = inboxItem?.inbox_id;
+  const { unreadInboxIds, markInboxRead } = workspace;
+  const inboxLabel = unreadInboxIds.size ? `收件箱，${unreadInboxIds.size} 条未读` : "收件箱";
+  const markRead = useCallback((ids: string[]) => {
+    void markInboxRead(ids).catch(() => alert.alert("无法保存已读状态", "请稍后重试。"));
+  }, [alert, markInboxRead]);
+  useFocusEffect(useCallback(() => {
+    if (inboxId && workspace.ready && !workspace.sessionEnded && !openingNotification) markRead([inboxId]);
+  }, [inboxId, markRead, openingNotification, workspace.ready, workspace.sessionEnded]));
   const topicId = chat?.id ?? null;
   const topic = workspace.detail?.topic.topic_id === topicId
     ? workspace.detail.topic : workspace.topics.find((item) => item.topic_id === topicId);
@@ -387,6 +396,25 @@ function Workspace({ params }: { params: WorkspaceParams }) {
       : <ActivityIndicator accessibilityLabel="正在恢复工作区" color={colors.accent} />}
   </View>;
 
+  const headerActions = <View style={layout.headerActions}>
+    <Pressable accessibilityRole="button" accessibilityLabel="设置中心" accessibilityState={{ expanded: chatSettingsOpen, disabled: profileSwitchBlocked || paging }}
+      disabled={profileSwitchBlocked || paging} onPress={() => {
+        haptic("light");
+        if (chat) { Keyboard.dismiss(); setChatSettingsPage("center"); } else showPage("settings");
+      }} style={({ pressed }) => [layout.backLink, pressed && styles.faded]}>
+      <Icon name="settings" size={22} color={colors.accent} />
+    </Pressable>
+    <Pressable accessibilityRole="button" accessibilityLabel={inboxLabel} accessibilityState={{ disabled: profileSwitchBlocked || paging }}
+      disabled={profileSwitchBlocked || paging} onPress={() => {
+        haptic("light");
+        Keyboard.dismiss();
+        setInboxProfileId(undefined);
+        router.push({ pathname: "/[page]", params: { page: "inbox" } });
+      }} style={({ pressed }) => [layout.backLink, pressed && styles.faded]}>
+      <InboxIcon count={unreadInboxIds.size} color={colors.accent} />
+    </Pressable>
+  </View>;
+
   if (chat) {
     const { id, newProfileId } = chat;
     const topicProfileId = topic?.profile_id ?? newProfileId ?? pendingFirst?.profile_id;
@@ -409,12 +437,7 @@ function Workspace({ params }: { params: WorkspaceParams }) {
               {status && <ProfileAvatar profile={workspace.profiles.find((item) => item.profile_id === topicProfileId)}
                 session={session} size={30} contextPercent={percent} />}
             </BackLink>}
-            trailing={<Pressable accessibilityRole="button" accessibilityLabel="设置中心" accessibilityState={{ expanded: chatSettingsOpen, disabled: profileSwitchBlocked || paging }}
-              disabled={profileSwitchBlocked || paging}
-              onPress={() => { haptic("light"); Keyboard.dismiss(); setChatSettingsPage("center"); }}
-              style={({ pressed }) => [layout.backLink, pressed && styles.faded]}>
-              <Icon name="settings" size={22} color={colors.accent} />
-            </Pressable>} />}
+            trailing={headerActions} />}
           targetMessageId={id === params.topicId && typeof params.messageId === "string" ? params.messageId : undefined}
           topic={topic}
           newProfileId={newProfileId}
@@ -490,9 +513,7 @@ function Workspace({ params }: { params: WorkspaceParams }) {
             <Text accessibilityRole="header" numberOfLines={1} style={[styles.wordmark, layout.wordmark, layout.brand]}>Hermes</Text>
             <View style={[layout.dot, { backgroundColor: connected ? "#2F9461" : "#888888" }]} />
           </Pressable>}
-          trailing={infiniteHome ? <Pressable accessibilityRole="button" accessibilityLabel="设置中心" onPress={() => showPage("settings")} style={layout.backLink}>
-            <Icon name="settings" size={22} color={colors.accent} />
-          </Pressable> : <Pressable accessibilityRole="button" accessibilityLabel="新建会话" accessibilityState={{ disabled: !profile }} disabled={!profile}
+          trailing={infiniteHome ? headerActions : <Pressable accessibilityRole="button" accessibilityLabel="新建会话" accessibilityState={{ disabled: !profile }} disabled={!profile}
             onPress={() => { if (profile) { haptic("medium"); startConversation(profile.profile_id); } }}
             style={({ pressed }) => [layout.compose, { backgroundColor: colors.accentFill }, (pressed || !profile) && styles.faded]}>
             <Icon name="compose" color={colors.onAccent} size={21} />
@@ -501,8 +522,10 @@ function Workspace({ params }: { params: WorkspaceParams }) {
       ) : <PageHeader title={workspace.infiniteFlow && page === "settings" ? "设置中心" : pageTitle}
         leading={settingsPage === "models" ? <BackLink title="设置中心" onPress={closeModelSettings} />
           : settingsPage ? <BackLink title={sections[rootSection].title} onPress={goBack} />
+          : params.page === "inbox" ? <BackLink title="聊天" onPress={() => router.canDismiss() ? goBack() : router.replace("/")} />
           : workspace.infiniteFlow && page === "inbox" ? <BackLink title="聊天" onPress={() => showPage("topics")} /> : undefined}
-        trailing={workspace.infiniteFlow && page === "settings" ? <CloseButton accessibilityLabel="返回聊天" onPress={() => showPage("topics")} /> : undefined} />}
+        trailing={page === "inbox" ? <MarkInboxReadAction items={workspace.inbox} profileId={inboxProfileId} unreadIds={unreadInboxIds} onMarkRead={markRead} />
+          : workspace.infiniteFlow && page === "settings" ? <CloseButton accessibilityLabel="返回聊天" onPress={() => showPage("topics")} /> : undefined} />}
       <ScrollView
         onScrollBeginDrag={() => topicListRef.current?.close()}
         contentContainerStyle={[styles.content, layout.page]}
@@ -529,7 +552,7 @@ function Workspace({ params }: { params: WorkspaceParams }) {
             description={archived ? undefined : "点击新建按钮开始对话。"} />
         ) : null)}
         {page === "inbox" && <InboxList items={workspace.inbox} profiles={workspace.profiles} profileId={inboxProfileId}
-          ready={workspace.ready} onProfile={setInboxProfileId} onOpen={(item) => {
+          ready={workspace.ready} unreadIds={unreadInboxIds} onProfile={setInboxProfileId} onOpen={(item) => {
             setInboxItem(item);
             router.push({ pathname: "/[page]", params: { page: "inbox-item" } });
           }} />}
@@ -615,17 +638,18 @@ function Workspace({ params }: { params: WorkspaceParams }) {
         {content}
       </View>
       {page === "topics" && profilePicker}
-      {!workspace.infiniteFlow && (!settingsPage || (managementPage && managementTabsVisible)) && (
+      {!workspace.infiniteFlow && params.page !== "inbox" && (!settingsPage || (managementPage && managementTabsVisible)) && (
         <View accessibilityRole="tablist" style={[layout.tabs, { borderColor: colors.edge, backgroundColor: colors.background }]}>
           {tabs.map((id) => {
             const { title, icon, activeIcon } = sections[id];
             const active = section === id;
             const color = active ? colors.accent : colors.muted;
             return (
-              <Pressable key={id} accessibilityRole="tab" accessibilityLabel={title} accessibilityState={{ selected: active }}
+              <Pressable key={id} accessibilityRole="tab" accessibilityLabel={id === "inbox" ? inboxLabel : title} accessibilityState={{ selected: active }}
                 onPress={() => { if (!active) haptic("selection"); showPage(id); }}
                 style={({ pressed }) => [layout.tab, pressed && styles.faded]}>
-                <Icon name={active ? activeIcon : icon} size={23} color={color} />
+                {id === "inbox" ? <InboxIcon count={unreadInboxIds.size} active={active} size={23} color={color} />
+                  : <Icon name={active ? activeIcon : icon} size={23} color={color} />}
                 <Text style={[layout.tabLabel, { color }]}>{title}</Text>
               </Pressable>
             );
@@ -670,6 +694,7 @@ const layout = StyleSheet.create({
   updateValue: { flex: 1, minWidth: 0, textAlign: "right" },
   updateId: { fontFamily: Platform.select({ ios: "Menlo", android: "monospace", default: "monospace" }) },
   backLink: { width: 48, minHeight: 48, alignItems: "center", justifyContent: "center" },
+  headerActions: { flexDirection: "row", alignItems: "center" },
   tabs: { width: "100%", maxWidth: 680, alignSelf: "center", flexDirection: "row", borderTopWidth: StyleSheet.hairlineWidth, paddingHorizontal: 8 },
   tab: { flex: 1, minHeight: 56, justifyContent: "center", alignItems: "center", gap: 3, paddingVertical: 6, paddingHorizontal: 2 },
   tabLabel: { fontSize: 13, fontWeight: "600", textAlign: "center" },

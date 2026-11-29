@@ -17,6 +17,7 @@ const light = {
   secondary: "#EFE5DA",
   field: "#EDE2D7",
   success: "#776349",
+  unread: "#B53739",
   error: "#A53F35",
   errorFill: "#F5E1D9",
 };
@@ -34,6 +35,7 @@ const night: typeof light = {
   secondary: "#382E27",
   field: "#392F28",
   success: "#C8B493",
+  unread: "#C53F42",
   error: "#EEA08D",
   errorFill: "#4B2B24",
 };

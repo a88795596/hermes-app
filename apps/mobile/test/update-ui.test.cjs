@@ -26,7 +26,7 @@ function mountWorkspace({ update, message, downloaded = false, reloadError, para
     setProfileId: (value) => { state.profileId = value; }, setError() {},
     ...context,
     workspace: {
-      profiles: [{ profile_id: "default", label: "默认" }], topics: [], pending: [], ready: true, network: "online",
+      profiles: [{ profile_id: "default", label: "默认" }], topics: [], pending: [], unreadInboxIds: new Set(), ready: true, network: "online",
       ...context.workspace,
     },
   };
@@ -447,6 +447,19 @@ test("首页仅在网络和连接器均在线时显示绿点，连接入口保�
     connection.props.onPress();
     assert.deepEqual(routes, [{ pathname: "/[page]", params: { page: "connection" } }]);
   }
+});
+
+test("收件箱列表保持未读，点开详情或从通知到达详情时才标记对应消息", () => {
+  const reads = [];
+  const context = { inboxItem: { inbox_id: "selected" }, section: "inbox", workspace: {
+    markInboxRead: async (ids) => { reads.push(ids); },
+  } };
+  const list = mountWorkspace({ context, params: { page: "inbox" } });
+  list.focusEffects.forEach((effect) => effect());
+  assert.deepEqual(reads, []);
+  const detail = mountWorkspace({ context, params: { page: "inbox-item" } });
+  detail.focusEffects.forEach((effect) => effect());
+  assert.deepEqual(reads, [["selected"]]);
 });
 
 test("普通标签与二级页面把标题交给统一顶栏，二级页面保留返回入口", () => {

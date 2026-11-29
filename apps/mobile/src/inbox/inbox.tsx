@@ -37,8 +37,20 @@ function itemProfile(item: InboxItem, profiles: Profile[]) {
   return profile ? profileLabel(profile) : "未标注档案";
 }
 
-function InboxRow({ item, profile, now, onOpen }: {
-  item: InboxItem; profile: string; now: Date; onOpen: (item: InboxItem) => void;
+export function InboxIcon({ count, active = false, size = 22, color }: {
+  count: number; active?: boolean; size?: number; color: string;
+}) {
+  const { colors } = useTheme();
+  return <View aria-hidden style={{ width: size, height: size }}>
+    <Icon name={active ? "inboxActive" : "inbox"} size={size} color={color} />
+    {count > 0 && <View style={[layout.countBadge, { backgroundColor: colors.unread }]}>
+      <Text allowFontScaling={false} style={[layout.countText, { color: colors.onAccent }]}>{count > 99 ? "99+" : count}</Text>
+    </View>}
+  </View>;
+}
+
+function InboxRow({ item, unread, profile, now, onOpen }: {
+  item: InboxItem; unread: boolean; profile: string; now: Date; onOpen: (item: InboxItem) => void;
 }) {
   const { colors, styles } = useTheme();
   const [focused, setFocused] = useState(false);
@@ -46,12 +58,13 @@ function InboxRow({ item, profile, now, onOpen }: {
   const plainText = useMemo(() => previewMarkdown.parse(item.text, {}).map(tokenText).join(" ").replace(/\s+/gu, " ").trim(), [item.text]);
   const preview = plainText || item.attachments?.map(({ name }) => name).join("、") || "";
   return (
-    <Pressable accessibilityRole="button" accessibilityLabel={`${title}，${profile}，${formatDateTime(item.created_at)}，${Array.from(preview).slice(0, 160).join("")}`}
+    <Pressable accessibilityRole="button" accessibilityLabel={`${title}，${profile}，${unread ? "未读，" : ""}${formatDateTime(item.created_at)}，${Array.from(preview).slice(0, 160).join("")}`}
       accessibilityHint="查看消息全文" onPress={() => { haptic("light"); onOpen(item); }}
       onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
       style={({ pressed }) => [layout.row, { borderColor: colors.edge }, focused && styles.focused, pressed && styles.faded]}>
       <View style={[layout.icon, { backgroundColor: colors.tint }]}>
         <Icon name={item.attachments?.length ? "attachment" : "chat"} size={21} color={colors.accent} />
+        {unread && <View aria-hidden style={[layout.unreadDot, { backgroundColor: colors.unread, borderColor: colors.background }]} />}
       </View>
       <View style={layout.rowContent}>
         <Text numberOfLines={2} ellipsizeMode="tail" style={styles.heading}>{title}</Text>
@@ -66,16 +79,30 @@ function InboxRow({ item, profile, now, onOpen }: {
   );
 }
 
-export function InboxList({ items, profiles, profileId, ready, onProfile, onOpen }: {
+function itemsForProfile(items: InboxItem[], profileId?: string) {
+  return profileId ? items.filter((item) => item.profile_id === profileId) : items;
+}
+
+export function MarkInboxReadAction({ items, profileId, unreadIds, onMarkRead }: {
+  items: InboxItem[]; profileId?: string; unreadIds: ReadonlySet<string>; onMarkRead: (ids: string[]) => void;
+}) {
+  const unread = itemsForProfile(items, profileId).filter((item) => unreadIds.has(item.inbox_id));
+  return <Action compact title="全部已读" disabled={!unread.length}
+    accessibilityLabel={profileId ? "将当前档案的消息全部标为已读" : "将收件箱消息全部标为已读"}
+    onPress={() => onMarkRead(unread.map((item) => item.inbox_id))} />;
+}
+
+export function InboxList({ items, profiles, profileId, ready, unreadIds, onProfile, onOpen }: {
   items: InboxItem[];
   profiles: Profile[];
   profileId?: string;
   ready: boolean;
+  unreadIds: ReadonlySet<string>;
   onProfile: (id: string | undefined) => void;
   onOpen: (item: InboxItem) => void;
 }) {
   const now = new Date();
-  const filtered = profileId ? items.filter((item) => item.profile_id === profileId) : items;
+  const filtered = itemsForProfile(items, profileId);
   return <>
     <ScrollView horizontal showsHorizontalScrollIndicator={false} style={layout.filterBar} contentContainerStyle={layout.filters}>
       <Action title="全部" selected={!profileId} toggled={!profileId} feedback={profileId ? "selection" : false} onPress={() => onProfile(undefined)} />
@@ -88,7 +115,8 @@ export function InboxList({ items, profiles, profileId, ready, onProfile, onOpen
     {groupTopics(filtered, now).map(({ title, rows }) => (
       <View key={title ?? "undated"}>
         {title && <SectionLabel>{title}</SectionLabel>}
-        {rows.map((item) => <InboxRow key={item.inbox_id} item={item} profile={itemProfile(item, profiles)} now={now} onOpen={onOpen} />)}
+        {rows.map((item) => <InboxRow key={item.inbox_id} item={item} unread={unreadIds.has(item.inbox_id)}
+          profile={itemProfile(item, profiles)} now={now} onOpen={onOpen} />)}
       </View>
     ))}
     {ready && !filtered.length && <EmptyState icon="inbox" title={profileId ? "此档案暂无消息" : "暂无消息"} />}
@@ -135,6 +163,10 @@ const layout = StyleSheet.create({
   filters: { gap: 8, paddingVertical: 1, alignItems: "center" },
   row: { flexDirection: "row", gap: 14, paddingVertical: 14, borderBottomWidth: StyleSheet.hairlineWidth },
   icon: { width: 40, height: 40, borderRadius: 11, alignItems: "center", justifyContent: "center" },
+  unreadDot: { position: "absolute", top: -2, right: -2, width: 11, height: 11, borderRadius: 6, borderWidth: 2 },
+  countBadge: { position: "absolute", left: "45%", top: -6, minWidth: 16, height: 16, borderRadius: 8,
+    paddingHorizontal: 4, alignItems: "center", justifyContent: "center" },
+  countText: { fontSize: 10, lineHeight: 14, fontWeight: "700", fontVariant: ["tabular-nums"], includeFontPadding: false },
   rowContent: { flex: 1, minWidth: 0, gap: 4 },
   metadata: { flexDirection: "row", alignItems: "center", gap: 8, marginTop: 6 },
   profile: { flex: 1, minWidth: 0 },

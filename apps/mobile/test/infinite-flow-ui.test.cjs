@@ -16,7 +16,7 @@ function mount({ enabled = false, section = "topics", params = {}, profiles } = 
     archiveInFlight: { current: false },
     workspace: {
       infiniteFlow: enabled, ready: true, preferencesSaving: false, pending: [], network: "online", connector_online: true,
-      topics: [], inbox: [], profiles: profiles ?? [{ profile_id: "daily", label: "日常助手" }, { profile_id: "research", label: "研究助手" }],
+      topics: [], inbox: [], unreadInboxIds: new Set(), profiles: profiles ?? [{ profile_id: "daily", label: "日常助手" }, { profile_id: "research", label: "研究助手" }],
       streamTopic: enabled ? { id: "stream", profileId: "daily" } : undefined,
       streamTopics: { daily: { id: "stream", profileId: "daily" }, research: { id: "research-stream", profileId: "research" } },
       topicDetails: { stream: { topic: { topic_id: "stream", profile_id: "daily" }, messages: ["日常消息"] },
@@ -53,7 +53,7 @@ function mount({ enabled = false, section = "topics", params = {}, profiles } = 
     "./chat/composer-menu": components("ComposerSheet", "PickerRow"),
     "./chat/topic-list": components("TopicList"),
     "./chat/assistant-stream-border": components("AssistantStreamBorder"),
-    "./inbox/inbox": components("InboxList", "InboxDetail"),
+    "./inbox/inbox": components("InboxList", "InboxDetail", "InboxIcon", "MarkInboxReadAction"),
     "./manage": components("ManagementMenu", "ManagementScreen", "ManagementProfileSelector"),
     "./manage/shared": components("Group", "Row", "Toggle"),
     "./notifications": { pushAvailable: false },
@@ -155,6 +155,20 @@ test("开启模式首页直接显示持续会话与 Profile 头像，底部无 T
   await new Promise(setImmediate);
   assert.equal(app.context.workspace.infiniteFlow, false);
   assert.equal(app.context.section, "topics");
+});
+
+test("普通会话和无限会话在设置右侧显示未读总数，可直接进入收件箱", () => {
+  for (const options of [{ enabled: true }, { params: { page: "conversation", topicId: "stream" } }]) {
+    const app = mount(options);
+    app.context.workspace.unreadInboxIds = new Set(["a", "b"]);
+    const chat = find(app.render(), (node) => node.type === "Conversation");
+    const [settings, inbox] = chat.props.renderHeader().props.trailing.props.children;
+    assert.equal(settings.props.accessibilityLabel, "设置中心");
+    assert.equal(inbox.props.accessibilityLabel, "收件箱，2 条未读");
+    assert.equal(inbox.props.children.props.count, 2);
+    inbox.props.onPress();
+    assert.deepEqual(app.events, [["push", { pathname: "/[page]", params: { page: "inbox" } }]]);
+  }
 });
 
 test("普通会话标题和无限会话的档案别名下方都显示当前会话状态", () => {
