@@ -22,6 +22,7 @@ function mountCommands(call, connected = true, reasoningSupported = false) {
   }).outputText;
   const exports = {};
   const modules = {
+    "./client-commands": require("../src/chat/client-commands.ts"),
     "expo-crypto": { randomUUID() {} },
     "react": {
       useState(initial) {
@@ -38,7 +39,7 @@ function mountCommands(call, connected = true, reasoningSupported = false) {
       },
     },
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
-    "react-native": { FlatList: "FlatList", Pressable: "Pressable", Text: "Text", View: "View", ActivityIndicator: "ActivityIndicator",
+    "react-native": { Platform: { OS: "ios" }, FlatList: "FlatList", Pressable: "Pressable", Text: "Text", View: "View", ActivityIndicator: "ActivityIndicator",
       StyleSheet: { create: (styles) => styles, hairlineWidth: 1 } },
     "react-native-reanimated": { __esModule: true, default: { View: "Animated.View" } },
     "react-native-safe-area-context": { SafeAreaView: "SafeAreaView" },
@@ -121,6 +122,43 @@ test("只显示原生目录项目，远端新增指令无须前端更新，支�
   assert.deepEqual(screen.selected, ["/fresh-native"]);
 });
 
+test("HTTP Runs 目录补齐 App 入口，沿用设备支持判定、搜索、路由和别名去重", async () => {
+  const server = [command("remote-only", { supported: false }), command("save", { supported: false }),
+    command("compose"), command("close-console", { aliases: ["exit"] })];
+  const screen = mountCommands(async () => server, true, true);
+  screen.render({ clientAvailable: (name) => name !== "mouse" });
+  await flush();
+  const rows = list(screen.render()).props.data;
+  const names = rows.map((row) => row.name);
+  assert.equal(new Set(names).size, names.length);
+  assert.deepEqual(names.slice(-2), ["remote-only", "mouse"]);
+  for (const name of ["skills", "model", "reasoning", "paste", "copy", "save", "mouse"]) assert.ok(names.includes(name));
+  assert.ok(!names.includes("restart"), "App 不为服务器合成缺失的操作");
+  assert.equal(rows.find((row) => row.name === "save").supported, true);
+  assert.equal(rows.find((row) => row.name === "remote-only").supported, false);
+  assert.deepEqual(rows.filter((row) => row.aliases.includes("exit")).map((row) => row.name), ["close-console"]);
+  assert.deepEqual(screen.search("prompt").props.data.map((row) => row.name), ["compose"]);
+  const paste = screen.search("粘贴").props.data[0];
+  list(screen.render()).props.renderItem({ item: paste }).props.onPress();
+  assert.deepEqual(screen.selected, ["/paste"]);
+  const mouse = screen.search("鼠标").props.data[0];
+  const disabled = list(screen.render()).props.renderItem({ item: mouse });
+  assert.equal(disabled.props.disabled, true);
+  assert.match(disabled.props.accessibilityHint, /网页版/);
+});
+
+test("离线命令面板仅列出本机可执行项，时间戳可选、远端操作不发请求", () => {
+  const screen = mountCommands(() => assert.fail("离线不得发起请求"), false);
+  const menu = screen.render({ clientAvailable: (name) => name !== "wake" });
+  const rows = list(menu).props.data;
+  for (const name of ["history", "save", "copy", "timestamps"]) assert.ok(rows.some((entry) => entry.name === name));
+  for (const name of ["login", "model", "restart", "skills", "clear", "wake"]) assert.ok(!rows.some((entry) => entry.name === name));
+  assert.deepEqual(rows.find((entry) => entry.name === "topic").subcommands, ["list", "id"]);
+  const history = screen.search("聊天记录").props.data.find((entry) => entry.name === "history");
+  list(screen.render()).props.renderItem({ item: history }).props.onPress();
+  assert.deepEqual(screen.selected, ["/history"]);
+});
+
 test("带参数命令展开输入，参数保留原文，取消及空参数执行均不改写目录", async () => {
   const title = command("title", { args_hint: "[name]" });
   const screen = mountCommands(async () => [title]);
@@ -180,6 +218,26 @@ test("不支持的命令展示原因并禁用，离线不请求目录或显示�
   const offline = mountCommands(async () => assert.fail("离线不能请求目录"), false);
   assert.equal(list(offline.render()), undefined);
   assert.match(text(offline.render()), /连接 Hermes/);
+});
+
+test("目录和搜索都优先显示当前 App 可操作的命令，各组保留原生顺序", async () => {
+  const entries = [
+    command("undo", { supported: false, description: "会话" }),
+    command("model", { supported: false, description: "会话" }),
+    command("reasoning", { supported: false, description: "会话" }),
+    command("version"),
+    command("skills", { supported: false }),
+    command("title", { description: "会话" }),
+    command("stop", { supported: false }),
+    command("resume", { supported: false, aliases: ["会话"] }),
+  ];
+  const names = (items) => items.props.data.map((entry) => entry.name);
+  const screen = mountCommands(async () => entries);
+  screen.render();
+  await flush();
+  assert.deepEqual(names(list(screen.render())), ["model", "version", "skills", "title", "stop", "undo", "reasoning", "resume"]);
+  assert.deepEqual(names(screen.search("会话")), ["model", "title", "undo", "reasoning", "resume"]);
+  assert.deepEqual(names(list(screen.render({ reasoningSupported: true }))), ["model", "reasoning", "title", "undo", "resume"]);
 });
 
 test("查询失败只显示错误和重试，关闭菜单取消请求并忽略迟到响应", async () => {
@@ -254,6 +312,18 @@ test("目录中的停止和技能保留已有 App 能力，新建会话根据原
   nodes(enabled.render()).find((node) => node.type === "Field").props.onChangeText("新的会话名称");
   nodes(enabled.render()).find((node) => node.props.title === "执行").props.onPress();
   assert.deepEqual(enabled.selected, ["/new 新的会话名称"]);
+});
+
+test("支持原生思考参数时可从菜单执行显示选项，也可留空进入强度选择器", async () => {
+  const entry = command("reasoning", { args_hint: "[强度或显示选项]", subcommands: ["show", "hide"] });
+  const screen = mountCommands(async () => [entry], true, true);
+  screen.render();
+  await flush();
+  list(screen.render()).props.renderItem({ item: entry }).props.onPress();
+  nodes(screen.render()).find((node) => node.props.title === "执行").props.onPress();
+  nodes(screen.render()).find((node) => node.props.title === "show").props.onPress();
+  nodes(screen.render()).find((node) => node.props.title === "执行").props.onPress();
+  assert.deepEqual(screen.selected, ["/reasoning", "/reasoning show"]);
 });
 
 test("技能子命令进入参数页，无参数保留浏览入口且不假装支持未开放的原生参数", async () => {

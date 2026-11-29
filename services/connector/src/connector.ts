@@ -1,22 +1,28 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { deliveryInstructions } from './delivery-context.js';
+import { discoverHandoff, sendHandoff } from './canonical-handoff.js';
+import { confirmHistoryMutation, executeHistoryMutation, historyCommands, prepareHistoryMutation, type HistoryMutation } from './canonical-history.js';
+import { configureSessionAction, executeSessionAction, queueMenu, QueueActions, replaceQueueEntry, sessionActionNames, sideTaskCompletion } from './canonical-session-actions.js';
+import { canonicalSlashNames, configureCanonicalSlash, executeCanonicalSlash, executeCanonicalTitle } from './canonical-slash.js';
 import {
   canonicalInteger, encodeControlResponse, normalizeCanonicalEvent, normalizeTurnOutcome,
   parseAdmissionReceipt, parseCanonicalEvent, parseControlReceipt, parseServerRequest, parseSessionSnapshot,
 } from '@hermes-mobile/hermes-adapter';
 import type { CanonicalAdmission, CanonicalPrompt, ServerRequest, SessionSnapshot } from '@hermes-mobile/hermes-adapter';
-import type { Command, CommandResult, ConnectorEvent, Control, NativeCommandResult, SessionStatus, TopicQuery, TopicQueryData } from '@hermes-mobile/protocol';
+import type { Command, CommandResult, ConnectorEvent, Control, NativeCommand, NativeCommandResult, SessionStatus, TopicQuery, TopicQueryData } from '@hermes-mobile/protocol';
 import { isReasoningEffort, MAX_CLARIFY_CHOICE_BYTES, MAX_MESSAGE_PROCESS_TEXT_BYTES } from '@hermes-mobile/protocol';
 import { attachmentBytes, attachmentFilename, hasReceivedAttachments, type DownloadAttachment, type ReceiveAttachments } from './attachments.js';
+import type { createDashboardManagement } from './management.js';
 import { Gateway, GatewayRefusal, integer, object } from './gateway.js';
 import type { JsonObject, WebappAccess } from './gateway.js';
 import { addProcessText, redactProcessText, removeStreamedCommentary, updateProcessTool } from './message-process.js';
-import { hasModel, modelCatalog } from './models.js';
+import { DefaultModelSettings, hasModel, modelCatalog } from './models.js';
 import { enableNativeCommands, NativeCommandFailure, nativeStatusOutput, resolveNativeCommand, tuiCommandList, type NativeCommands } from './native-commands.js';
 import { Spool } from './spool.js';
 import type { Binding, Cursor, NativePending, Turn } from './spool.js';
 import { contextUsage, QueryUnavailable, queryTimeout, runtimeVersion, sessionStatus, skillList, webappSkills } from './topic-query.js';
 import { topicTitleEvent } from './topic-title.js';
+import { executeWorkspaceCommand, workspaceCommand, workspaceCommandNames } from './workspace-commands.js';
 import { boundedText, commandDigest, result, stableId, text } from './wire.js';
 
 type Target =
@@ -26,8 +32,28 @@ type Target =
 type BufferState = { frames: JsonObject[]; bytes: number };
 
 const maxReasoningBytes = 2 * MAX_MESSAGE_PROCESS_TEXT_BYTES;
-const nativeSessionMutations = new Set(['undo', 'compress', 'new', 'reset']);
-const nativeMutationUnavailable = '此原生处理程序属于 HTTP Runs 会话，当前网关未提供可验证的会话缓存重载与续接接口。';
+const nativeSessionMutations = new Set<string>(historyCommands);
+const gatewayArgs: Record<string, string> = { undo: '[轮数]', compress: '[主题或 --preview]', new: '[名称]', reset: '[名称]',
+  fast: '[on|off|status] [--global]', branch: '[新话题名称]', rewind: '[轮次 | fork 轮次]', handoff: '<目标平台>' };
+
+function canonicalCatalog(entries: NativeCommand[], plugin: boolean, hostUpdates: boolean) {
+  const native = new Set(plugin ? entries.filter(entry => entry.supported).map(entry => entry.name) : []);
+  // These handlers read the attached session's workspace, token usage, and live context.
+  for (const name of ['context', 'diff', 'usage', 'title']) native.delete(name);
+  const commands = enableNativeCommands(entries, ['status', 'version', 'fast', ...historyCommands])
+    .map(entry => {
+      if (sessionActionNames.includes(entry.name)) return configureSessionAction(entry);
+      if (workspaceCommandNames.includes(entry.name)) return workspaceCommand(entry);
+      if (canonicalSlashNames.includes(entry.name) && !native.has(entry.name)) {
+        return configureCanonicalSlash(entry, hostUpdates);
+      }
+      if (entry.supported && (!entry.args_hint || entry.name === 'branch' || entry.name === 'rewind') && Object.hasOwn(gatewayArgs, entry.name)) {
+        return { ...entry, args_hint: gatewayArgs[entry.name] };
+      }
+      return entry;
+    });
+  return { commands, native };
+}
 
 type Session = {
   binding: Binding;
@@ -87,11 +113,15 @@ function reusedReplyText(turn: Turn | undefined, text: string | undefined): stri
 export class CanonicalConnector {
   readonly #profiles = new Map<string, Profile>();
   readonly #sessions = new Map<string, Session>();
+  readonly #queueActions = new QueueActions();
   readonly #bindings = new Map<string, Binding>();
   readonly #attaching = new Map<string, Promise<Session>>();
   readonly #receiving = new Set<string>();
-  readonly #topicQueues = new Map<string, Promise<void>>();
+  readonly #commandQueues = new Map<string, Promise<void>>();
+  readonly #defaultModels: DefaultModelSettings;
   readonly #nativeWatchers = new Set<string>();
+  readonly #historyConfirmations = new Map<string, { binding: Binding; epoch: string; instance: string;
+    name: string; command: string; mutation: HistoryMutation; expires: number }>();
   readonly #shutdown = new AbortController();
   #closed = false;
 
@@ -102,13 +132,15 @@ export class CanonicalConnector {
     readonly downloadAttachment: DownloadAttachment,
     readonly receiveAttachments?: ReceiveAttachments,
     readonly nativeCommands?: NativeCommands,
+    readonly manage?: ReturnType<typeof createDashboardManagement>,
   ) {
+    this.#defaultModels = new DefaultModelSettings(manage);
     for (const binding of spool.bindings()) this.#bindings.set(binding.topicId, binding);
-    // Existing uncertain native mutations must retain their admission fence.
-    // The API plugin cannot verify that a canonical gateway reloaded its cache.
+    // Only newer records contain the exact fenced gateway request needed to recover its durable receipt.
     for (const pending of spool.nativePending()) if (spool.transport(pending.binding.topicId) === 'canonical') {
-      spool.finishNative(pending.commandId, { ...result(pending.commandId, 'unknown', {
-        error: '原生命令的会话变更尚未确认；当前网关无法验证缓存重载，请先检查 Hermes 会话。',
+      if (pending.history) this.#watchNative(pending);
+      else spool.finishNative(pending.commandId, { ...result(pending.commandId, 'unknown', {
+        error: '旧版原生命令的会话变更尚未确认，请先检查 Hermes 会话。',
       }) });
     }
     for (const pending of spool.nativeRequests()) {
@@ -125,6 +157,7 @@ export class CanonicalConnector {
     this.#profiles.clear();
     this.#sessions.clear();
     this.#attaching.clear();
+    this.#historyConfirmations.clear();
   }
 
   async #profile(ref: string): Promise<Profile> {
@@ -157,28 +190,32 @@ export class CanonicalConnector {
   }
 
   async #commandCatalog(binding: Binding, gateway: Gateway) {
-    if (this.nativeCommands) {
-      try {
-        const native = await this.nativeCommands.catalog(binding.profileRef, this.#shutdown.signal);
-        return {
-          commands: enableNativeCommands(native, ['status', 'version', 'fast']).map((entry) => nativeSessionMutations.has(entry.name)
-            ? { ...entry, supported: false, unavailable_reason: nativeMutationUnavailable } : entry),
-          native: new Set(native.filter((entry) => entry.supported).map((entry) => entry.name)),
-        };
-      } catch (error) {
-        if (!(error instanceof QueryUnavailable)) throw error;
+    const [plugin, tui] = await Promise.allSettled([
+      this.nativeCommands?.catalog(binding.profileRef, this.#shutdown.signal),
+      gateway.rpc('commands.catalog', { session_id: binding.sessionId }, undefined, queryTimeout).then(tuiCommandList),
+    ]);
+    if (plugin.status === 'fulfilled' && plugin.value) {
+      // Both registries describe this connection. Keep terminal-only entries visible
+      // so the App can explain their availability alongside plugin commands.
+      const entries = [...plugin.value];
+      const known = new Set(entries.flatMap(entry => [entry.name, ...entry.aliases]));
+      for (const entry of tui.status === 'fulfilled' ? tui.value : []) {
+        if (known.has(entry.name) || entries.length >= 1024) continue;
+        const aliases = entry.aliases.filter(alias => !known.has(alias));
+        entries.push({ ...entry, aliases });
+        known.add(entry.name);
+        for (const alias of aliases) known.add(alias);
       }
+      return canonicalCatalog(entries, true, !!this.manage?.updateHost);
     }
-    try {
-      return { commands: enableNativeCommands(tuiCommandList(await gateway.rpc('commands.catalog', { session_id: binding.sessionId }, undefined, queryTimeout)),
-        ['status', 'version', 'fast']), native: new Set<string>() };
-    } catch (error) {
-      if (error instanceof GatewayRefusal && error.code === -32601) throw new QueryUnavailable();
-      throw error;
-    }
+    if (tui.status === 'fulfilled') return canonicalCatalog(tui.value, false, !!this.manage?.updateHost);
+    if (plugin.status === 'rejected' && !(plugin.reason instanceof QueryUnavailable)) throw plugin.reason;
+    if (tui.reason instanceof GatewayRefusal && tui.reason.code === -32601) throw new QueryUnavailable();
+    throw tui.reason;
   }
 
   async query({ kind, topic_id, profile_ref, session_id, include_context, include_reasoning }: TopicQuery): Promise<TopicQueryData> {
+    const menuDeadline = Date.now() + queryTimeout;
     const binding = this.#bindings.get(topic_id);
     if (!binding || binding.profileRef !== profile_ref || binding.sessionId !== session_id) {
       throw new Error('无法验证 Hermes 会话绑定');
@@ -187,7 +224,15 @@ export class CanonicalConnector {
     const session = await this.#attach(binding);
     const { gateway } = session;
     try {
-      if (kind === 'commands') return { kind, commands: (await this.#commandCatalog(binding, gateway)).commands };
+      if (kind === 'commands') {
+        const { commands, native } = await this.#commandCatalog(binding, gateway);
+        return { kind, commands: await Promise.all(commands.map(async entry => {
+          if (entry.name === 'handoff' && !native.has(entry.name)) return (await discoverHandoff(gateway, binding, entry, menuDeadline)).entry;
+          if (entry.name === 'queue') return queueMenu(gateway, binding.sessionId, id => this.spool.hasIntent(binding.topicId, id),
+            entry, Math.max(1, menuDeadline - Date.now())).catch(() => entry);
+          return entry;
+        })) };
+      }
       if (kind === 'skills' && typeof this.access !== 'string') {
         return { kind, skills: await webappSkills(this.access, profile_ref) };
       }
@@ -242,18 +287,64 @@ export class CanonicalConnector {
     }
   }
 
-  #enqueue(topicId: string, task: () => Promise<void>): Promise<void> {
-    const previous = this.#topicQueues.get(topicId) ?? Promise.resolve();
+  #enqueue(key: string, task: () => Promise<void>): Promise<void> {
+    const previous = this.#commandQueues.get(key) ?? Promise.resolve();
     const next = previous.catch(() => {}).then(task);
-    this.#topicQueues.set(topicId, next);
+    this.#commandQueues.set(key, next);
     void next.finally(() => {
-      if (this.#topicQueues.get(topicId) === next) this.#topicQueues.delete(topicId);
+      if (this.#commandQueues.get(key) === next) this.#commandQueues.delete(key);
     }).catch(() => {});
     return next;
   }
 
   command(command: Command, current: () => boolean): Promise<void> {
-    return this.#enqueue(command.topic_id, () => this.#command(command, current));
+    const run = () => this.#command(command, current);
+    // Each profile has one pre-binding event buffer; ordinary commands use only their topic queue.
+    return this.#enqueue(command.topic_id, () => command.kind === 'create'
+      ? this.#enqueue(`create:${command.profile_ref}`, run) : run());
+  }
+
+  async #historyDecision(session: Session, command: Extract<Command, { kind: 'native_command' }>, name: string,
+    args: string): Promise<HistoryMutation | NativeCommandResult> {
+    const { gateway, binding } = session;
+    const { approval, confirmation_id } = command.body;
+    if (approval !== undefined) {
+      if (approval !== 'once') throw new NativeCommandFailure('当前网关支持单次确认，请重新选择“仅本次”。');
+      if (!confirmation_id) throw new NativeCommandFailure('请更新 App 后重新执行命令，确认要修改的会话历史。');
+      const saved = this.#historyConfirmations.get(confirmation_id);
+      if (!saved || saved.expires <= Date.now() || saved.name !== name || saved.command !== command.body.command
+        || saved.binding.topicId !== binding.topicId || saved.binding.sessionId !== binding.sessionId
+        || saved.binding.profileRef !== binding.profileRef || saved.binding.profileId !== binding.profileId
+        || saved.epoch !== gateway.identity.authorityEpoch || saved.instance !== gateway.identity.instanceId) {
+        throw new NativeCommandFailure('此确认已失效或与当前命令不符，请重新执行命令并确认。');
+      }
+      this.#historyConfirmations.delete(confirmation_id);
+      const snapshot = parseSessionSnapshot(await gateway.rpc('session.resume', { session_id: binding.sessionId, omit_messages: true }));
+      this.#checkSnapshot(session, snapshot);
+      if (snapshot.revision !== saved.mutation.revision || snapshot.executionGeneration !== saved.mutation.generation
+        || snapshot.running || snapshot.pending.length || snapshot.prompts.length || snapshot.openRequests.length) {
+        throw new NativeCommandFailure('确认期间会话已变化，请重新执行命令并确认。');
+      }
+      // A new turn can still arrive after this read. The mutation always uses the original row and fences.
+      return saved.mutation;
+    }
+    const raw = await gateway.rpc('session.resume', { session_id: binding.sessionId,
+      ...(['undo', 'retry', 'rewind'].includes(name) ? { display_projection: true } : { omit_messages: true }) });
+    const snapshot = parseSessionSnapshot(raw);
+    this.#checkSnapshot(session, snapshot);
+    const prepared = prepareHistoryMutation(name, args, raw, snapshot, binding.profileRef, command.body.command);
+    if ('output' in prepared) return prepared;
+    const confirmation = await confirmHistoryMutation(gateway, binding.sessionId, prepared);
+    if (!confirmation) return prepared;
+    const now = Date.now();
+    // Unused dialogs expire, and restarting the connector requires a fresh confirmation.
+    for (const [id, saved] of this.#historyConfirmations) {
+      if (saved.expires > now && this.#historyConfirmations.size < 128) break;
+      this.#historyConfirmations.delete(id);
+    }
+    this.#historyConfirmations.set(command.command_id, { binding, epoch: gateway.identity.authorityEpoch,
+      instance: gateway.identity.instanceId, name, command: command.body.command, mutation: prepared, expires: now + 10 * 60_000 });
+    return confirmation;
   }
 
   async #command(command: Command, current: () => boolean): Promise<void> {
@@ -343,10 +434,61 @@ export class CanonicalConnector {
       let receipt: CommandResult;
       try {
         const catalog = await this.#commandCatalog(binding, session.gateway);
-        const { entry, args } = resolveNativeCommand(command.body.command, catalog.commands);
+        const selected = resolveNativeCommand(command.body.command, catalog.commands);
+        const handoff = selected.entry.name === 'handoff' && !catalog.native.has('handoff')
+          ? await discoverHandoff(session.gateway, binding, selected.entry) : undefined;
+        const entry = handoff?.entry ?? selected.entry;
+        const args = selected.args;
         if (!entry.supported) throw new NativeCommandFailure(entry.unavailable_reason || '当前会话通道未开放此原生命令。');
+        if (command.body.approval !== undefined && !['new', 'reset', 'undo'].includes(entry.name)
+          && !(entry.name === 'queue' && /^(?:clear$|rm\s)/iu.test(args))) {
+          throw new NativeCommandFailure('此确认与当前命令不符，请重新执行命令。');
+        }
         if (!current() || !session.gateway.connected) throw new NativeCommandFailure('连接已中断，命令尚未执行。');
-        if (entry.name === 'fast') {
+        if (handoff) {
+          dispatched = !!args;
+          receipt = result(id, 'ok', { native_result: await sendHandoff(session.gateway, ref, handoff, args) });
+        } else if (nativeSessionMutations.has(entry.name)) {
+          const decision = await this.#historyDecision(session, command, entry.name, args);
+          if ('output' in decision) {
+            receipt = result(id, 'ok', { native_result: decision });
+          } else {
+            if (!current() || !session.gateway.connected) throw new NativeCommandFailure('连接已中断，命令尚未执行。');
+            const request = { commandId: id, name: entry.name, binding, history: decision };
+            try { this.spool.beginNative(request); }
+            catch { throw new NativeCommandFailure('请等待当前会话任务结束并确认结果后再执行此命令。'); }
+            pending = request;
+            dispatched = true;
+            receipt = result(id, 'ok', await executeHistoryMutation(session.gateway, binding.sessionId, id, decision));
+          }
+        } else if (entry.name === 'queue' && (!args || /^(?:list|edit|rm|clear|steer)(?:\s|$)/iu.test(args))) {
+          dispatched = command.body.approval !== undefined || /^steer\s/iu.test(args);
+          const decision = await this.#queueActions.prepare(session.gateway, binding, command, args,
+            sub => this.spool.hasIntent(binding.topicId, sub), (receipt, sub) => {
+              if (this.spool.hasIntent(binding.topicId, sub)) this.#applyReceipt(session, receipt, sub);
+            });
+          if ('output' in decision) receipt = result(id, 'ok', { native_result: decision });
+          else {
+            pending = { commandId: id, name: entry.name, binding, mutating: false, queueEdit: decision };
+            this.spool.beginNative(pending);
+            dispatched = true;
+            session.buffer = { frames: [], bytes: 0 };
+            receipt = result(id, 'ok', { native_result: await replaceQueueEntry(session.gateway, binding, id, decision) });
+          }
+        } else if (workspaceCommandNames.includes(entry.name)) {
+          dispatched = true;
+          receipt = result(id, 'ok', await executeWorkspaceCommand(session.gateway, binding.sessionId, entry.name, args, id, ref));
+        } else if (sessionActionNames.includes(entry.name)) {
+          dispatched = true;
+          receipt = result(id, 'ok', await executeSessionAction(session.gateway, binding.sessionId, entry.name, args, id, command.body.command));
+        } else if (entry.name === 'title') {
+          dispatched = !!args;
+          receipt = result(id, 'ok', await executeCanonicalTitle(session.gateway, binding.sessionId, args, id));
+        } else if (canonicalSlashNames.includes(entry.name) && !catalog.native.has(entry.name)) {
+          dispatched = true;
+          receipt = result(id, 'ok', await executeCanonicalSlash(session.gateway, binding.sessionId, entry.name, args,
+            { access: this.access, profileRef: binding.profileRef, signal: this.#shutdown.signal, manage: this.manage }));
+        } else if (entry.name === 'fast') {
           const tokens = args.toLowerCase().replace(/[\u2010-\u2015\u2212]/gu, '-').split(/\s+/u);
           const global = tokens.includes('--global');
           const mode = tokens.filter((token) => token !== '--global' && token !== '--session').join(' ');
@@ -396,24 +538,34 @@ export class CanonicalConnector {
           receipt = result(id, 'ok', { native_result: { output } });
         } else {
           if (!this.nativeCommands) throw new NativeCommandFailure('请配置 Hermes 原生命令插件连接。');
+          let storedSessionId: string | undefined;
+          if (entry.name === 'handoff') {
+            const snapshot = parseSessionSnapshot(await session.gateway.rpc('session.resume', {
+              session_id: binding.sessionId, omit_messages: true,
+            }));
+            this.#checkSnapshot(session, snapshot);
+            if (!text(snapshot.storedSessionId, 512)) throw new NativeCommandFailure('Hermes 未返回可验证的持久会话标识。');
+            storedSessionId = snapshot.storedSessionId;
+          }
           const request = { commandId: id, name: entry.name, binding, mutating: false };
           this.spool.beginNative(request);
           pending = request;
           dispatched = true;
           const native_result = await this.nativeCommands.execute(ref, binding.sessionId, id, command.body.command,
-            this.#shutdown.signal, command.body.approval);
+            this.#shutdown.signal, command.body.approval, undefined, storedSessionId);
           this.#validateNativeMutation(entry.name, native_result);
           receipt = result(id, 'ok', { native_result });
         }
       } catch (error) {
         receipt = result(id, error instanceof NativeCommandFailure ? error.status : dispatched ? 'unknown' : 'error', {
-          error: error instanceof NativeCommandFailure ? error.message
+          error: error instanceof NativeCommandFailure ? boundedText(error.message, 1024)
             : error instanceof QueryUnavailable ? '当前 Hermes 连接未提供原生命令目录。' : 'Hermes 无法确认原生命令的结果。',
         });
       }
       if (this.#closed) return;
       if (pending) {
-        this.spool.finishNative(id, { ...receipt });
+        await this.#finishNative(pending, receipt);
+        if (pending.queueEdit) this.#drain(session);
         if (receipt.status === 'unknown') this.#watchNative(pending);
       } else {
         this.spool.finish(id, { ...receipt });
@@ -456,46 +608,13 @@ export class CanonicalConnector {
     }
     if (command.kind === 'model_options' || command.kind === 'select_model') {
       if (!this.spool.begin(id, digest)) return;
-      if (command.kind === 'select_model' && command.body.global === true) {
-        this.spool.finish(id, { ...result(id, 'error', {
-          error: '当前网关模式不支持保存默认模型，请使用 HTTP Runs 模式。',
-        }) });
-        return;
-      }
       try {
-        const catalog = modelCatalog(await session.gateway.rpc('model.options', { session_id: binding.sessionId }));
-        let receipt = result(id, 'ok', { model_result: { type: 'catalog', catalog } });
+        let receipt: CommandResult;
         if (command.kind === 'select_model') {
-          const { provider, model } = command.body;
-          receipt = result(id, 'error', { error: '此模型已不可用，请重新打开 /model。' });
-          if (hasModel(catalog, { provider, model })) {
-            const snapshot = parseSessionSnapshot(await session.gateway.rpc('session.resume', {
-              session_id: binding.sessionId, omit_messages: true,
-            }));
-            this.#checkSnapshot(session, snapshot);
-            // 将模型切换确认绑定到发出确认时的空闲版本。
-            if (snapshot.running || snapshot.pending.length) {
-              receipt = result(id, 'error', { error: '请等待当前回复完成后再切换模型。' });
-            } else if (current() && session.gateway.connected) {
-              const reply = await session.gateway.rpc('session.mutate', {
-                session_id: binding.sessionId, request_id: id, operation: 'model',
-                payload: { provider, model, ...(command.body.confirm && { confirm: command.body.confirm }) },
-                expected_revision: canonicalInteger(snapshot.revision),
-                expected_generation: canonicalInteger(snapshot.executionGeneration),
-              }, id);
-              receipt = result(id, 'unknown', { error: 'Hermes 无法确认模型选择' });
-              if (reply.session_id === binding.sessionId && reply.operation === 'model') {
-                if (reply.status === 'confirmation_required' && typeof reply.confirm === 'string' &&
-                  /^[a-f0-9]{64}$/.test(reply.confirm) && text(reply.confirm_message, 16 * 1024)) {
-                  receipt = result(id, 'ok', { model_result: { type: 'confirmation', confirm: reply.confirm, message: reply.confirm_message } });
-                } else if (reply.status === 'deferred') {
-                  receipt = result(id, 'ok', { model_result: { type: 'deferred', selection: { provider, model } } });
-                } else if (text(reply.model, 512) && text(reply.provider, 256)) {
-                  receipt = result(id, 'ok', { model_result: { type: 'selected', selection: { provider: reply.provider, model: reply.model } } });
-                }
-              }
-            }
-          }
+          receipt = await this.#selectModel(command, session, current);
+        } else {
+          const catalog = modelCatalog(await session.gateway.rpc('model.options', { session_id: binding.sessionId }));
+          receipt = result(id, 'ok', { model_result: { type: 'catalog', catalog } });
         }
         this.spool.finish(id, { ...receipt });
       } catch (error) {
@@ -648,7 +767,7 @@ export class CanonicalConnector {
       const receipt = parseAdmissionReceipt(await session.gateway.rpc('prompt.submit', {
         session_id: binding.sessionId, submission_id: command.body.submission_id,
         // Hermes 在入站阶段补入图片识别结果，随后设置的 api_text 会将它覆盖。
-        ...(images.length ? { text: prompt, attachments: images } : { text, api_text: prompt }),
+        ...(images.length ? { text: prompt, attachments: images } : { text: command.body.display ?? text, api_text: prompt }),
         ...(session.gateway.clarifyBatch ? { clarify_batch: true } : {}),
       }, id));
       if (receipt.kind === 'voice_stopped') {
@@ -670,6 +789,54 @@ export class CanonicalConnector {
     }
   }
 
+  async #selectModel(command: Extract<Command, { kind: 'select_model' }>, session: Session, current: () => boolean): Promise<CommandResult> {
+    const { command_id: id, body: { provider, model, confirm, global } } = command;
+    const { binding, gateway } = session;
+    const session_id = binding.sessionId;
+    const defaults = this.#defaultModels;
+    if (global && !defaults.available(binding.profileRef)) {
+      return result(id, 'error', { error: '无法保存默认模型，请检查当前配置档案的 Hermes 控制台连接。' });
+    }
+    const catalog = modelCatalog(await gateway.rpc('model.options', { session_id }));
+    if (!hasModel(catalog, { provider, model })) return result(id, 'error', { error: '此模型已不可用，请重新打开 /model。' });
+    const pending = global ? defaults.takeConfirmation(command) : undefined;
+    if (global && confirm && !pending) return result(id, 'error', { error: '模型确认已失效，请重新选择模型。' });
+    if (pending?.step === 'default') {
+      if (catalog.provider !== provider || catalog.model !== model) {
+        return result(id, 'error', { error: '会话模型已变化，请重新选择要保存的默认模型。' });
+      }
+      if (!current() || !gateway.connected) return result(id, 'error', { error: '连接已中断，尚未保存默认模型。' });
+      return defaults.save(command, true, true);
+    }
+
+    const snapshot = parseSessionSnapshot(await gateway.rpc('session.resume', { session_id, omit_messages: true }));
+    this.#checkSnapshot(session, snapshot);
+    if (snapshot.running || snapshot.pending.length) return result(id, 'error', { error: '请等待当前回复完成后再切换模型。' });
+    if (!current() || !gateway.connected) return result(id, 'error', { error: '连接已中断，尚未切换模型。' });
+    const nativeConfirm = pending?.step === 'session' ? pending.nativeToken : confirm;
+    const reply = await gateway.rpc('session.mutate', {
+      session_id, request_id: id, operation: 'model',
+      payload: { provider, model, ...(nativeConfirm && { confirm: nativeConfirm }) },
+      expected_revision: canonicalInteger(snapshot.revision), expected_generation: canonicalInteger(snapshot.executionGeneration),
+    }, id);
+    const unknown = result(id, 'unknown', { error: global ? '无法确认会话模型的切换结果，尚未保存默认模型。' : 'Hermes 无法确认模型选择' });
+    if (reply.session_id !== session_id || reply.operation !== 'model') return unknown;
+    if (reply.status === 'confirmation_required' && typeof reply.confirm === 'string' &&
+      /^[a-f0-9]{64}$/.test(reply.confirm) && text(reply.confirm_message, 16 * 1024)) {
+      if (nativeConfirm) return result(id, 'error', { error: 'Hermes 未接受会话模型确认，请重新选择模型。' });
+      return global ? defaults.confirmation(command, { step: 'session', nativeToken: reply.confirm }, reply.confirm_message)
+        : result(id, 'ok', { model_result: { type: 'confirmation', confirm: reply.confirm, message: reply.confirm_message } });
+    }
+    if (reply.status === 'deferred') return global
+      ? result(id, 'error', { error: '当前会话模型切换已排队。请在切换生效后再保存默认模型。' })
+      : result(id, 'ok', { model_result: { type: 'deferred', selection: { provider, model } } });
+    if (!text(reply.model, 512) || !text(reply.provider, 256)) return unknown;
+    if (!global) return result(id, 'ok', { model_result: { type: 'selected', selection: { provider: reply.provider, model: reply.model } } });
+    if (reply.model !== model || reply.provider !== provider || reply.status !== undefined) return unknown;
+    if (!current() || !gateway.connected) return result(id, 'error', { error: '当前会话模型已切换。连接已中断，尚未保存默认模型。' });
+    return defaults.save(command, false, true);
+  }
+
   #failedWrite(id: string, error: unknown, steering = false): void {
     const refused = knownRefusal(error);
     const reason = refused && error.reason && /^[a-z0-9_]{1,64}$/u.test(error.reason) ? error.reason : undefined;
@@ -682,13 +849,57 @@ export class CanonicalConnector {
 
   #validateNativeMutation(name: string, receipt: NativeCommandResult): void {
     if (receipt.session_id !== undefined || receipt.rewound_turns !== undefined || receipt.reset !== undefined
-      || (receipt.title !== undefined && name !== 'title')) {
+      || receipt.branch !== undefined || receipt.queue_replacement !== undefined || (receipt.title !== undefined && name !== 'title')) {
       throw new NativeCommandFailure('当前网关无法验证此原生命令返回的会话变更，执行结果尚未确认。', 'unknown');
     }
   }
 
+  async #finishNative(pending: NativePending, receipt: CommandResult): Promise<void> {
+    const branch = receipt.native_result?.branch;
+    const child = pending.history?.action.operation === 'branch' && receipt.status === 'ok' && branch
+      ? { ...pending.binding, topicId: branch.topic_id, sessionId: branch.session_id } : undefined;
+    const replacement = receipt.native_result?.queue_replacement;
+    const earlier = replacement && this.spool.turn(pending.binding.topicId, replacement.admission_id);
+    const recovered: ConnectorEvent[] = [];
+    if (pending.queueEdit && earlier && !earlier.submissionId) {
+      // The acknowledgement may be the first proof that a previously unassigned (even completed)
+      // gateway turn belongs to this edit. Republish its existing message ID with the new association.
+      const key = [pending.commandId, earlier.admissionId, 'replacement'];
+      const linked = { ...earlier, submissionId: pending.commandId };
+      const message = assistantMessage(linked, key);
+      if (message) recovered.push(message);
+      recovered.push({ type: 'submission', topic_id: linked.topicId, submission_id: pending.commandId, status: linked.status,
+        event_id: stableId([linked.topicId, 'submission', ...key]) });
+    }
+    this.spool.finishNative(pending.commandId, { ...receipt }, undefined, child,
+      recovered.map(frame => ({ id: frame.event_id, body: { ...frame } })));
+    if (child) this.#bindings.set(child.topicId, child);
+    if (pending.queueEdit && receipt.status === 'ok') {
+      // An edited turn may already have finished while its acknowledgement was lost.
+      const session = await this.#attach(pending.binding).catch(() => undefined);
+      if (session && replacement) {
+        this.#drain(session);
+        try {
+          const raw = await session.gateway.rpc('prompt.receipt', { session_id: pending.binding.sessionId,
+            admission_id: replacement.admission_id, include_result: true });
+          const row = parseAdmissionReceipt(raw);
+          if (row.kind === 'admission' && row.admissionId === replacement.admission_id) {
+            this.#checkReceipt(session, row);
+            this.#applyReceipt(session, row, pending.commandId);
+          }
+        } catch { session.gateway.close(); }
+      }
+    }
+    if (!pending.history || receipt.status === 'unknown') return;
+    // The history fence paused projection while the owner committed. Reattach this topic only,
+    // replaying from its last durable cursor, including frames received from other Hermes clients.
+    this.#sessions.delete(pending.binding.topicId);
+    await this.#attach(pending.binding).catch(() => {});
+  }
+
   #watchNative(pending: NativePending): void {
-    if (!this.nativeCommands || pending.mutating !== false || this.#closed || this.#nativeWatchers.has(pending.commandId)) return;
+    if ((!pending.history && !pending.queueEdit && (!this.nativeCommands || pending.mutating !== false))
+      || this.#closed || this.#nativeWatchers.has(pending.commandId)) return;
     this.#nativeWatchers.add(pending.commandId);
     const native = this.nativeCommands;
     const exists = () => !this.#closed && this.spool.nativeRequests(pending.binding.topicId)
@@ -699,17 +910,29 @@ export class CanonicalConnector {
         if (!exists()) return;
         let receipt: CommandResult;
         try {
-          // Read the original receipt only; an unknown execution must never be dispatched again.
-          const native_result = await native.result(pending.binding.profileRef, pending.binding.sessionId,
-            pending.commandId, this.#shutdown.signal);
-          this.#validateNativeMutation(pending.name, native_result);
-          receipt = result(pending.commandId, 'ok', { native_result });
+          if (pending.queueEdit) {
+            const { gateway } = await this.#attach(pending.binding);
+            if (gateway.identity.profileId !== pending.binding.profileId || !exists()) continue;
+            receipt = result(pending.commandId, 'ok', { native_result: await replaceQueueEntry(gateway, pending.binding,
+              pending.commandId, pending.queueEdit) });
+          } else if (pending.history) {
+            // Canonical mutations replay their durable receipt only for the original ID, payload and fences.
+            const gateway = await (await this.#profile(pending.binding.profileRef)).gateway;
+            if (gateway.identity.profileId !== pending.binding.profileId || !exists()) continue;
+            receipt = result(pending.commandId, 'ok', await executeHistoryMutation(gateway,
+              pending.binding.sessionId, pending.commandId, pending.history));
+          } else {
+            const native_result = await native!.result(pending.binding.profileRef, pending.binding.sessionId,
+              pending.commandId, this.#shutdown.signal);
+            this.#validateNativeMutation(pending.name, native_result);
+            receipt = result(pending.commandId, 'ok', { native_result });
+          }
         } catch (error) {
           if (!(error instanceof NativeCommandFailure) || error.status !== 'error') continue;
           receipt = result(pending.commandId, 'error', { error: error.message });
         }
         await this.#enqueue(pending.binding.topicId, async () => {
-          if (exists()) this.spool.finishNative(pending.commandId, { ...receipt });
+          if (exists()) await this.#finishNative(pending, receipt);
         });
         return;
       }
@@ -943,6 +1166,16 @@ export class CanonicalConnector {
     const key = [event.replayEpoch, event.sequence];
     if (session.cursor && session.cursor.epoch !== event.replayEpoch && !session.buffer) {
       session.gateway.close();
+      return;
+    }
+    const sideAnswer = sideTaskCompletion(event);
+    if (sideAnswer) {
+      const id = stableId([binding.topicId, event.type, ...key]);
+      const frame: Extract<ConnectorEvent, { type: 'message' }> = {
+        type: 'message', event_id: id, topic_id: binding.topicId, message_id: id, text: sideAnswer, status: 'final',
+      };
+      this.spool.record(binding.topicId, [{ id, body: { ...frame } }], session.reasoning.size ? undefined : cursor);
+      session.cursor = cursor;
       return;
     }
     const projection = normalizeCanonicalEvent(event);

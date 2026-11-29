@@ -105,6 +105,9 @@ export function registerPersonalRoutes(api: FastifyInstance, store: Store, confi
     const profile_ref = findProfile(refs, pathId(request));
     const operation = params.operation;
     if (!isManagementOperation(operation)) throw new ApiError(404, "NOT_FOUND", "找不到该管理操作。");
+    if (operation.startsWith("nous.") && !bridge.nousLoginSupported()) {
+      throw new ApiError(503, "LOGIN_UNAVAILABLE", "请连接支持账号登录的 Hermes 连接器。");
+    }
     if (profile_ref === "all" || profile_ref === "current") invalid("请选择具体的 Hermes 配置档案。");
     const { input } = record(request.body ?? {}, ["input"]);
     return success(request, await bridge.manage({ profile_ref, operation, input: input === undefined ? {} : record(input) }));
@@ -112,6 +115,7 @@ export function registerPersonalRoutes(api: FastifyInstance, store: Store, confi
   api.get(`${prefix}/status`, requireDevice, (request) => success(request, {
     connector_online: bridge.online(), reasoning_supported: bridge.reasoningSupported(), attachments_supported: bridge.attachmentsSupported(),
     native_commands_supported: bridge.nativeCommandsSupported(),
+    ...(bridge.nousLoginSupported() && { nous_login_supported: true }),
   }));
   api.get(`${prefix}/topics`, requireDevice, async (request) => {
     const { include_archived } = record(request.query);
@@ -237,14 +241,16 @@ export function registerPersonalRoutes(api: FastifyInstance, store: Store, confi
 
   api.post(`${prefix}/topics/:id/command-requests`, requireDevice, async (request, reply) => {
     const topicId = pathId(request);
-    const body = record(request.body, ["request_id", "command", "approval"]);
+    const body = record(request.body, ["request_id", "command", "approval", "confirmation_id"]);
     const approval = body.approval;
     if (approval !== undefined && approval !== "once" && approval !== "always") invalid("原生命令确认级别无效。");
     const id = uuid(body.request_id, "请求 ID");
+    const confirmationId = body.confirmation_id === undefined ? undefined : uuid(body.confirmation_id, "原确认请求 ID");
+    if (confirmationId && (confirmationId === id || approval !== "once")) invalid("单次确认必须引用先前的命令请求。");
     const command = string(body.command, "原生命令", 8 * 1024);
     if (!/^\/\S/u.test(command) || /[\r\n\u2028\u2029]/u.test(command)) invalid("请输入以 / 开头的单行命令。");
     const result = await store.transaction((db) => requestNativeCommand(db, refs, topicId, id, command,
-      !bridge.online() ? "offline" : bridge.nativeCommandsSupported() ? "ready" : "legacy", approval));
+      !bridge.online() ? "offline" : bridge.nativeCommandsSupported() ? "ready" : "legacy", approval, confirmationId));
     bridge.pump();
     return accepted(request, reply, result);
   });

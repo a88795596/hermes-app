@@ -15,6 +15,7 @@ export function registerBridge(api: FastifyInstance, store: Store, refs: Set<str
     socket: WebSocket;
     reasoning: boolean;
     nativeCommands: boolean;
+    nousLogin: boolean;
     attachments: boolean;
     pump: () => void;
     query: (target: Omit<TopicQuery, "type" | "request_id">) => Promise<TopicQueryResult>;
@@ -163,7 +164,8 @@ export function registerBridge(api: FastifyInstance, store: Store, refs: Set<str
         }
       });
     };
-    active = { socket, reasoning, nativeCommands, attachments, pump, query, manage: request.headers["x-hermes-mobile-management"] === "1" ? manage : undefined };
+    active = { socket, reasoning, nativeCommands, attachments, pump, query, nousLogin: request.headers["x-hermes-mobile-nous-login"] === "1",
+      manage: request.headers["x-hermes-mobile-management"] === "1" ? manage : undefined };
     socket.on("pong", () => { alive = true; });
     const heartbeat = setInterval(() => {
       if (!alive || [...sent.values()].some((sentAt) => Date.now() - sentAt > 90_000)) return socket.terminate();
@@ -207,9 +209,11 @@ export function registerBridge(api: FastifyInstance, store: Store, refs: Set<str
             }
             const topic = await store.transaction((db) => applyResult(db, frame, refs));
             if (topic.session_id) sessions.set(topic.id, topic.session_id);
+            if (frame.native_result?.branch) sessions.set(frame.native_result.branch.topic_id, frame.native_result.branch.session_id);
             sent.delete(frame.command_id);
             send({ type: "ack", id: frame.command_id });
             changed(topic.id);
+            if (frame.native_result?.branch) changed(frame.native_result.branch.topic_id);
             pump();
           } else if (frame.type === "delivery") {
             // shortcut: 兼容旧连接器的队列，旧部署清空队列并升级后移除。
@@ -247,6 +251,7 @@ export function registerBridge(api: FastifyInstance, store: Store, refs: Set<str
     online: () => active !== undefined && active.socket.readyState === active.socket.OPEN,
     reasoningSupported: () => active?.reasoning === true && active.socket.readyState === active.socket.OPEN,
     nativeCommandsSupported: () => active?.nativeCommands === true && active.socket.readyState === active.socket.OPEN,
+    nousLoginSupported: () => !!active?.manage && active.nousLogin && active.socket.readyState === active.socket.OPEN,
     attachmentsSupported: () => active?.attachments === true && active.socket.readyState === active.socket.OPEN,
     pump: () => active?.pump(),
     async query(target: Omit<TopicQuery, "type" | "request_id">) {

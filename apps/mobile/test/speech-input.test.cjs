@@ -255,3 +255,49 @@ test("Android 权限弹窗的短暂后台事件不取消首次语音授权", asy
   await app.background();
   assert.equal(app.current.busy, false, "录音已经开始后进入后台必须停止");
 });
+
+test("前台唤醒仅写入口令后的听写，停止、离开和权限拒绝均不会重新监听", async (t) => {
+  const app = mount(); t.after(app.close);
+  assert.equal(app.current.wake, undefined);
+  await app.current.start("已有草稿");
+  assert.equal(app.current.wake, "waiting");
+  app.emit("result", { id: "recording-1", text: "旁边的对话", isFinal: false });
+  assert.deepEqual(app.drafts, []);
+  app.emit("result", { id: "recording-1", text: "旁边的对话 嘿 Hermes，帮我整理", isFinal: false });
+  await app.settle();
+  assert.equal(app.current.wake, "dictating");
+  assert.equal(app.draft, "已有草稿 帮我整理");
+  await app.background();
+  assert.equal(app.current.wake, undefined);
+  app.emit("result", { id: "recording-1", text: "Hey Hermes 后台文字", isFinal: false });
+  assert.equal(app.draft, "已有草稿 帮我整理");
+  assert.deepEqual(app.calls.filter(([kind]) => kind === "cancel"), [["cancel", "recording-1"]]);
+  await app.current.start("");
+  app.emit("result", { id: "recording-2", text: "Hey Hermes, test", isFinal: false });
+  assert.equal(app.draft, "test");
+  await app.blur();
+  assert.equal(app.current.wake, undefined);
+  const denied = mount({ start: async () => { throw new Error("麦克风未授权"); } }); t.after(denied.close);
+  await denied.current.start("");
+  assert.equal(denied.current.wake, undefined);
+  assert.match(denied.current.error, /麦克风未授权/);
+});
+
+test("唤醒等待超时释放麦克风，听写在停止讲话后结束并保留草稿", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const app = mount(); t.after(app.close);
+  await app.current.start("");
+  await app.settle();
+  t.mock.timers.tick(60_000);
+  await app.settle();
+  assert.equal(app.current.wake, undefined);
+  assert.deepEqual(app.drafts, []);
+  await app.current.start("");
+  app.emit("result", { id: "recording-2", text: "嘿赫尔墨斯，整理记录", isFinal: false });
+  await app.settle();
+  t.mock.timers.tick(6_000);
+  await app.settle();
+  assert.equal(app.current.wake, undefined);
+  assert.equal(app.draft, "整理记录");
+  assert.deepEqual(app.calls.filter(([kind]) => kind === "stop"), [["stop", "recording-2"]]);
+});

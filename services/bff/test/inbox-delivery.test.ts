@@ -207,7 +207,9 @@ test("指定会话的文件投递写入匹配档案的消息列表并保留幂�
     assert.deepEqual((await Promise.all([post(delivery), post(delivery)])).map((receipt) => receipt.statusCode), [204, 204]);
     assert.deepEqual(JSON.parse((await updated)[0].toString()), { type: "changed" });
     const detail = (await app.inject({ url: `/mobile/v1/topics/${topicId}`, headers: device })).json().data;
-    assert.deepEqual(detail.messages, [{ message_id: delivery.delivery_id, role: "assistant", text: "", status: "final", attachments: [attachment] }]);
+    assert.ok(Number.isFinite(Date.parse(detail.messages[0].created_at)));
+    assert.deepEqual(detail.messages, [{ message_id: delivery.delivery_id, role: "assistant", text: "", status: "final",
+      created_at: detail.messages[0].created_at, attachments: [attachment] }]);
     assert.ok(detail.topic.updated_at > "2020-01-01T00:00:00.000Z");
     assert.deepEqual((await app.inject({ url: `/mobile/v1/topics/${otherTopicId}`, headers: device })).json().data.messages, []);
     const file = await app.inject({ url: `/mobile/v1/attachments/${attachmentId}`, headers: device });
@@ -266,7 +268,7 @@ test("指定会话的文件投递写入匹配档案的消息列表并保留幂�
       { message_id: string; text: string; reply_status?: { warning?: string; progress?: string; review_summary?: string } }[];
     const updatedMessages = await readMessages();
     assert.deepEqual(updatedMessages.find(({ message_id }) => message_id === userId)?.reply_status, { progress: latest.text });
-    assert.deepEqual(updatedMessages.find(({ message_id }) => message_id === warning.delivery_id),
+    assert.partialDeepStrictEqual(updatedMessages.find(({ message_id }) => message_id === warning.delivery_id),
       { message_id: warning.delivery_id, role: "assistant", text: "", status: "final", reply_status: { warning: warning.text } });
     assert(!updatedMessages.some(({ text }) => text === warning.text || text.startsWith("⏳")));
 
@@ -279,7 +281,7 @@ test("指定会话的文件投递写入匹配档案的消息列表并保留幂�
     assert.equal((await readMessages()).find(({ message_id }) => message_id === nextUserId)?.reply_status, undefined);
 
     assert.equal((await post(summary)).statusCode, 204);
-    assert.deepEqual((await readMessages()).find(({ message_id }) => message_id === summary.delivery_id),
+    assert.partialDeepStrictEqual((await readMessages()).find(({ message_id }) => message_id === summary.delivery_id),
       { message_id: summary.delivery_id, role: "assistant", text: "", status: "final", reply_status: { review_summary: summary.text } });
   } finally {
     mobile?.terminate();

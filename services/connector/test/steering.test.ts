@@ -120,6 +120,10 @@ test('submission wire validates the internal steering flag without changing repl
   assert(automatic.type === 'command' && legacy.type === 'command');
   assert.equal(commandDigest(automatic), commandDigest(legacy));
   assert.notEqual(commandDigest(automatic), commandDigest({ ...legacy, kind: 'submit', body: { submission_id: id, text: '不同要求' } }));
+  const generated = bridgeFrame(JSON.stringify({ ...frame, body: { submission_id: id, text: '补充要求', display: '/plan 摘要' } }));
+  assert.ok(generated.type === 'command' && generated.kind === 'submit' && generated.body.display === '/plan 摘要');
+  assert.notEqual(commandDigest(generated), commandDigest(legacy));
+  assert.throws(() => bridgeFrame(JSON.stringify({ ...frame, body: { ...frame.body, display: '/plan 摘要' } })));
   assert.throws(() => bridgeFrame(JSON.stringify({ ...frame, kind: 'steer' })));
 });
 

@@ -1,7 +1,7 @@
 {
   "ios": {
     "engine": "hot-updater/interface@1",
-    "hash": "d60a81444db533b019b17f28edbaf94c3934197ffd4f0e643874a41204ac8061",
+    "hash": "1f3dabdeb45e21c204dbd067a9a24565ebbc7deaf3ba61122a10c4325651ac5c",
     "sources": [
       {
         "type": "contents",
@@ -86,12 +86,30 @@
       },
       {
         "type": "contents",
+        "id": "dependency:expo-battery",
+        "contents": "expo-battery@58.0.4",
+        "reasons": [
+          "native-dependency"
+        ],
+        "hash": "08276459b321c650fbeb42ac7e3cde3eae981efd0cdca4cea308da6e9992f085"
+      },
+      {
+        "type": "contents",
         "id": "dependency:expo-blur",
         "contents": "expo-blur@58.0.6",
         "reasons": [
           "native-dependency"
         ],
         "hash": "4055e639dea23090cebcf9182d46a79b536d558d45b09e2c2705247ecdbd2197"
+      },
+      {
+        "type": "contents",
+        "id": "dependency:expo-clipboard",
+        "contents": "expo-clipboard@58.0.4",
+        "reasons": [
+          "native-dependency"
+        ],
+        "hash": "06b9bbfb81298ee555e132622a49438743445bfcb06483530bef6476bec4e3b8"
       },
       {
         "type": "contents",
@@ -493,7 +511,7 @@
         "reasons": [
           "extra-source"
         ],
-        "hash": "7af842a8c55ed169bd63c04c008467efd555171378ef956dd7cf4283990f75ad"
+        "hash": "69318db741b0ffdb42e59b7f86710ab248a559c180f16442e04a13e07221f76c"
       },
       {
         "type": "file",
@@ -525,7 +543,7 @@
         "reasons": [
           "extra-source"
         ],
-        "hash": "dc8ebf7a515efa0eba4f0b703120a3175ea582a96335fc027d0e91cc2fffecde"
+        "hash": "597c556b755d9606cfffcc238391f5651d605d8aaa29104dae65f4763cf7ac6a"
       },
       {
         "type": "file",
@@ -550,12 +568,20 @@
           "extra-source"
         ],
         "hash": "7bd7c4044b32a58a5bd2b8b7045c41eb9be2f9c4a826fdee8c6741385cf56a5e"
+      },
+      {
+        "type": "file",
+        "filePath": "plugins/with-chat-pointer-events.js",
+        "reasons": [
+          "extra-source"
+        ],
+        "hash": "b25d81080d2ae3bb759e7d80b6994e80f3b0cd00056639dfcb07b2314c61f9a9"
       }
     ]
   },
   "android": {
     "engine": "hot-updater/interface@1",
-    "hash": "8bbc6af1c185b1e7250b7c8d816d2f7e5e6fb5874aebd26be4f9fb12ba2bbf83",
+    "hash": "ba352ccd9635f3d3b22c8f1b6dfc53a95678b4a1b3d6bab234c95e6ce9d1fc67",
     "sources": [
       {
         "type": "contents",
@@ -640,12 +666,30 @@
       },
       {
         "type": "contents",
+        "id": "dependency:expo-battery",
+        "contents": "expo-battery@58.0.4",
+        "reasons": [
+          "native-dependency"
+        ],
+        "hash": "08276459b321c650fbeb42ac7e3cde3eae981efd0cdca4cea308da6e9992f085"
+      },
+      {
+        "type": "contents",
         "id": "dependency:expo-blur",
         "contents": "expo-blur@58.0.6",
         "reasons": [
           "native-dependency"
         ],
         "hash": "4055e639dea23090cebcf9182d46a79b536d558d45b09e2c2705247ecdbd2197"
+      },
+      {
+        "type": "contents",
+        "id": "dependency:expo-clipboard",
+        "contents": "expo-clipboard@58.0.4",
+        "reasons": [
+          "native-dependency"
+        ],
+        "hash": "06b9bbfb81298ee555e132622a49438743445bfcb06483530bef6476bec4e3b8"
       },
       {
         "type": "contents",
@@ -1029,7 +1073,7 @@
         "reasons": [
           "extra-source"
         ],
-        "hash": "7af842a8c55ed169bd63c04c008467efd555171378ef956dd7cf4283990f75ad"
+        "hash": "69318db741b0ffdb42e59b7f86710ab248a559c180f16442e04a13e07221f76c"
       },
       {
         "type": "file",
@@ -1101,7 +1145,15 @@
         "reasons": [
           "extra-source"
         ],
-        "hash": "dc8ebf7a515efa0eba4f0b703120a3175ea582a96335fc027d0e91cc2fffecde"
+        "hash": "597c556b755d9606cfffcc238391f5651d605d8aaa29104dae65f4763cf7ac6a"
+      },
+      {
+        "type": "file",
+        "filePath": "plugins/with-chat-pointer-events.js",
+        "reasons": [
+          "extra-source"
+        ],
+        "hash": "b25d81080d2ae3bb759e7d80b6994e80f3b0cd00056639dfcb07b2314c61f9a9"
       }
     ]
   },
@@ -1112,6 +1164,7 @@
         "app.json",
         "app.config.js",
         "eas.json",
+        "plugins/with-chat-pointer-events.js",
         "modules/speech-recognition/index.ts",
         "modules/speech-recognition/expo-module.config.json",
         "../../scripts/setup-speech-recognition.py",
@@ -1122,6 +1175,7 @@
         "app.json",
         "app.config.js",
         "eas.json",
+        "plugins/with-chat-pointer-events.js",
         "modules/speech-recognition/index.ts",
         "modules/speech-recognition/expo-module.config.json",
         "../../scripts/setup-speech-recognition.py",

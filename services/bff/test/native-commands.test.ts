@@ -142,6 +142,15 @@ test("原生破坏性命令确认使用新请求，确认级别参与幂等校�
     assert.deepEqual(commands.get(approvedId)?.payload.body, { command, approval });
     assert.equal((await post({ request_id: approvedId, command })).statusCode, 409);
   }
+  const id = randomUUID();
+  const accepted = { request_id: id, command, approval: "once", confirmation_id: request_id };
+  for (const patch of [{ confirmation_id: "invalid" }, { confirmation_id: id }, { approval: "always" }, { approval: undefined }]) {
+    assert.equal((await post({ ...accepted, ...patch })).statusCode, 422);
+  }
+  assert.equal((await post(accepted)).statusCode, 202);
+  assert.deepEqual(commands.get(id)?.payload.body, { command, approval: "once", confirmation_id: request_id });
+  assert.equal((await post(accepted)).statusCode, 202);
+  assert.equal((await post({ ...accepted, confirmation_id: randomUUID() })).statusCode, 409);
   await assert.rejects(store.transaction((db) => applyResult(db, { ...confirmation,
     native_result: { output: "已执行", reset: true, session_id: "new-session" } }, new Set(["work"]))));
   assert.deepEqual(commands.get(request_id)?.result, confirmation);
@@ -170,6 +179,11 @@ test("命令目录和执行报文在边界拒绝非法结构与超长正文", ()
   assert.throws(() => bridgeFrame(JSON.stringify({ ...command, body: { command: "/context", profile_ref: "outside" } })));
   const result = { type: "command_result", command_id: randomUUID(), status: "ok", native_result: { output: "" } };
   assert.deepEqual(connectorFrame(result), result);
+  const prompt = { text: "生成计划", display: "/plan 添加测试" };
+  assert.deepEqual(connectorFrame({ ...result, native_prompt: prompt }), { ...result, native_prompt: prompt });
+  for (const patch of [{ text: "" }, { display: 1 }, { text: "x".repeat(65537) }, { profile_ref: "other" }]) {
+    assert.throws(() => connectorFrame({ ...result, native_prompt: { ...prompt, ...patch } }));
+  }
   for (const native_result of [{ output: 1 }, { output: "x".repeat(256 * 1024 + 1) }, { output: "ok", extra: true }]) {
     assert.throws(() => connectorFrame({ ...result, native_result }));
   }
@@ -179,14 +193,37 @@ test("命令目录和执行报文在边界拒绝非法结构与超长正文", ()
   }
   assert.throws(() => connectorFrame({ ...result, native_result: { output: "ok", title: "🦉".repeat(101) } }));
   for (const native_result of [{ output: "ok", session_id: "rotated-session" }, { output: "ok", rewound_turns: 2 },
-    { output: "", confirmation: "确认？" }]) {
+    { output: "", confirmation: "确认？" }, { output: "", confirmation: "确认？", confirmation_once_only: true }]) {
     assert.deepEqual(connectorFrame({ ...result, native_result }), { ...result, native_result });
   }
   for (const patch of [{ session_id: "" }, { session_id: "x".repeat(513) }, { session_id: "bad\0id" }, { reset: false }, { reset: "true" },
     { rewound_turns: -1 }, { rewound_turns: 1.5 }, { rewound_turns: Number.MAX_SAFE_INTEGER + 1 }, { rewound_turns: "1" },
-    { confirmation: "" }, { confirmation: "x".repeat(16 * 1024 + 1) }, { confirmation: true }]) {
+    { confirmation: "" }, { confirmation: "x".repeat(16 * 1024 + 1) }, { confirmation: true },
+    { confirmation_once_only: true }, { confirmation: "确认？", confirmation_once_only: false }, { prefill: 1 }]) {
     assert.throws(() => connectorFrame({ ...result, native_result: { output: "ok", ...patch } }));
   }
+});
+
+test("只有活动会话的后续回合命令能追加消息", async (t) => {
+  const { store, topic, post } = await harness(t, true);
+  const apply = (frame: CommandResult) => store.transaction((db) => applyResult(db, frame, new Set(["work"])));
+  for (const [command, native_result] of [["/status", { output: "结果" }],
+    ["/plan 测试", { output: "计划", title: "新标题" }]] as const) {
+    const command_id = randomUUID();
+    await post({ request_id: command_id, command });
+    await assert.rejects(apply({ type: "command_result", command_id, status: "ok",
+      native_result, native_prompt: { text: "执行", display: command } }), { statusCode: 422 });
+  }
+  const undoId = randomUUID();
+  await post({ request_id: undoId, command: "/undo" });
+  await assert.rejects(apply({ type: "command_result", command_id: undoId, status: "ok",
+    native_result: { output: "请确认", confirmation: "撤回？", prefill: "未撤回" } }), { statusCode: 422 });
+  const command_id = randomUUID();
+  await post({ request_id: command_id, command: "/goal 测试" });
+  await apply({ type: "command_result", command_id, status: "unknown" });
+  topic.session_id = "another-session";
+  await assert.rejects(apply({ type: "command_result", command_id, status: "ok",
+    native_result: { output: "继续" }, native_prompt: { text: "执行", display: "/goal 测试" } }), { statusCode: 422 });
 });
 
 test("仅原生压缩可以旋转绑定，重复结果幂等，后续提交使用新会话", async (t) => {

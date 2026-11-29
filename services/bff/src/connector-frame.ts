@@ -1,5 +1,5 @@
 import type { ConnectorFrame, Control, InboxDelivery, MessageProcessStep, ModelResult, NativeCommand, NativeCommandResult, ReplyStatus, SessionStatus } from "@hermes-mobile/protocol";
-import { MAX_CLARIFY_CHOICE_BYTES, MAX_INBOX_TITLE_BYTES, MAX_MESSAGE_PROCESS_STEPS, MAX_MESSAGE_PROCESS_TEXT_BYTES, MAX_TOPIC_TITLE_BYTES, reasoningEfforts } from "@hermes-mobile/protocol";
+import { MAX_CLARIFY_CHOICE_BYTES, MAX_INBOX_TITLE_BYTES, MAX_MESSAGE_PROCESS_STEPS, MAX_MESSAGE_PROCESS_TEXT_BYTES, MAX_NATIVE_PROMPT_BYTES, MAX_TOPIC_TITLE_BYTES, reasoningEfforts } from "@hermes-mobile/protocol";
 import { deliverySessionId, invalid, record, string, uuid } from "./validation.js";
 import { receivedAttachmentReferences } from "./received-attachments.js";
 
@@ -97,15 +97,39 @@ function modelResult(value: unknown): ModelResult {
 }
 
 function nativeResult(value: unknown): NativeCommandResult {
-  const body = record(value, ["output", "title", "session_id", "rewound_turns", "reset", "confirmation"]);
+  const body = record(value, ["output", "title", "session_id", "rewound_turns", "reset", "confirmation", "confirmation_once_only", "prefill", "branch", "queue_replacement"]);
+  const replacement = body.queue_replacement === undefined ? undefined : record(body.queue_replacement,
+    ["previous_submission_id", "admission_id", "submission_id", "text"]);
+  const branch = body.branch === undefined ? undefined : record(body.branch, ["topic_id", "session_id", "title", "prefill", "history"]);
+  let history: { role: "user" | "assistant"; text: string }[] | undefined;
+  if (branch?.history !== undefined) {
+    if (!Array.isArray(branch.history) || branch.history.length > 100) invalid("分支历史超出限制。");
+    history = branch.history.map((row) => {
+      const message = record(row, ["role", "text"]);
+      return { role: option(message.role, ["user", "assistant"]), text: string(message.text, "分支历史正文", 128 * 1024) };
+    });
+    if (history.reduce((bytes, message) => bytes + Buffer.byteLength(message.text), 0) > 128 * 1024) invalid("分支历史超出限制。");
+  }
   if (body.reset !== undefined && body.reset !== true) invalid("会话重置回执无效。");
+  if (body.confirmation_once_only !== undefined && (body.confirmation_once_only !== true || body.confirmation === undefined)) {
+    invalid("仅本次选项需要原生命令确认提示。");
+  }
   if (body.rewound_turns !== undefined && (typeof body.rewound_turns !== "number" || !Number.isSafeInteger(body.rewound_turns)
     || body.rewound_turns < 0)) invalid("撤回轮数无效。");
   return { output: string(body.output, "命令输出", 256 * 1024, true),
+    ...(replacement && { queue_replacement: { previous_submission_id: uuid(replacement.previous_submission_id, "原提交 ID"),
+      admission_id: string(replacement.admission_id, "受理 ID", 512), submission_id: uuid(replacement.submission_id, "新提交 ID"),
+      text: string(replacement.text, "排队正文", MAX_NATIVE_PROMPT_BYTES) } }),
+    ...(branch && { branch: { topic_id: uuid(branch.topic_id, "分支话题 ID"), session_id: string(branch.session_id, "分支会话 ID", 512),
+      title: string(branch.title, "分支标题", MAX_TOPIC_TITLE_BYTES),
+      ...(history && { history }),
+      ...(branch.prefill !== undefined && { prefill: string(branch.prefill, "分支草稿", MAX_NATIVE_PROMPT_BYTES) }) } }),
     ...(body.title === undefined ? {} : { title: string(body.title, "话题标题", MAX_TOPIC_TITLE_BYTES) }),
     ...(body.session_id === undefined ? {} : { session_id: string(body.session_id, "会话 ID", 512) }),
     ...(body.rewound_turns === undefined ? {} : { rewound_turns: body.rewound_turns as number }),
     ...(body.reset === true ? { reset: true } : {}),
+    ...(body.confirmation_once_only === true ? { confirmation_once_only: true } : {}),
+    ...(body.prefill === undefined ? {} : { prefill: string(body.prefill, "撤回的输入", MAX_NATIVE_PROMPT_BYTES) }),
     ...(body.confirmation === undefined ? {} : { confirmation: string(body.confirmation, "原生命令确认提示", 16 * 1024) }) };
 }
 
@@ -137,8 +161,9 @@ export function connectorFrame(value: unknown): ConnectorFrame {
       invalid("管理操作结果无效。");
     }
     case "command_result": {
-      const body = record(value, ["type", "command_id", "status", "session_id", "admission_id", "error", "control_status", "model_result", "native_result", "title", "steering"]);
+      const body = record(value, ["type", "command_id", "status", "session_id", "admission_id", "error", "control_status", "model_result", "native_result", "native_prompt", "title", "steering"]);
       if (body.steering !== undefined && body.steering !== true) invalid("连接器的插话结果标记无效。");
+      const prompt = body.native_prompt === undefined ? undefined : record(body.native_prompt, ["text", "display"]);
       return { type, command_id: uuid(body.command_id, "命令 ID"), status: option(body.status, ["ok", "error", "unknown"]),
         ...(body.steering === true ? { steering: true } : {}),
         ...(body.session_id === undefined ? {} : { session_id: string(body.session_id, "会话 ID", 512) }),
@@ -147,6 +172,8 @@ export function connectorFrame(value: unknown): ConnectorFrame {
         ...(body.control_status === undefined ? {} : { control_status: option(body.control_status, controlStatuses) }),
         ...(body.model_result === undefined ? {} : { model_result: modelResult(body.model_result) }),
         ...(body.native_result === undefined ? {} : { native_result: nativeResult(body.native_result) }),
+        ...(prompt && { native_prompt: { text: string(prompt.text, "后续消息", MAX_NATIVE_PROMPT_BYTES),
+          display: string(prompt.display, "显示文本", MAX_NATIVE_PROMPT_BYTES) } }),
         ...(body.title === undefined ? {} : { title: string(body.title, "话题标题", MAX_TOPIC_TITLE_BYTES) }) };
     }
     case "topic_query_result": {

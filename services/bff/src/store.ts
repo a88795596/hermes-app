@@ -47,6 +47,8 @@ export function openStore(connectionString: string) {
           data jsonb NOT NULL
         );
         CREATE INDEX IF NOT EXISTS messages_topic_position_idx ON messages (topic_id, position);
+        ALTER TABLE messages ADD COLUMN IF NOT EXISTS created_at timestamptz;
+        ALTER TABLE messages ALTER COLUMN created_at SET DEFAULT clock_timestamp();
         CREATE TABLE IF NOT EXISTS submissions (
           id uuid PRIMARY KEY,
           topic_id uuid NOT NULL REFERENCES topics(id),
@@ -76,6 +78,10 @@ export function openStore(connectionString: string) {
           created_at timestamptz NOT NULL DEFAULT now()
         );
         CREATE INDEX IF NOT EXISTS commands_pending_idx ON commands (position) WHERE result IS NULL;
+        -- A submission and its user message were inserted in the same transaction.
+        -- Older assistant events have no reliable creation time.
+        UPDATE messages m SET created_at = c.created_at FROM submissions s JOIN commands c ON c.id = s.id
+        WHERE m.created_at IS NULL AND m.id = s.message_id AND m.topic_id = c.topic_id AND m.data->>'role' = 'user';
         UPDATE commands SET result = jsonb_build_object(
           'type', 'command_result', 'command_id', id, 'status', 'error'
         ) WHERE result IS NULL AND payload->>'kind' = 'summarize_title';

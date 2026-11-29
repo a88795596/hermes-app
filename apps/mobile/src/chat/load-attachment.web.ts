@@ -34,3 +34,13 @@ export async function saveAttachment(session: Session, item: Attachment): Promis
     else content.dispose();
   }
 }
+
+export async function saveChatFile(name: string, mime: string, body: string) {
+  const url = URL.createObjectURL(new Blob([body], { type: mime }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  document.body.appendChild(link);
+  try { link.click(); } finally { link.remove(); setTimeout(() => URL.revokeObjectURL(url), 60_000); }
+  return true;
+}

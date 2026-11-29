@@ -82,7 +82,7 @@ BFF 和连接器在同一个容器运行，PostgreSQL 由 Compose 单独启动�
 
 从旧部署升级时，保留 PostgreSQL、连接器的 SQLite 和 Hermes 的数据卷，并换用原版 Hermes。已有 `mobile_…` 会话通过原版 HTTP Runs 继续发送，需保留对应的 `HERMES_API_URL` 与 `HERMES_API_KEY`。这些会话从原版会话接口读取标题，并通过同一个 Hermes 实例的 Webapp 暂存普通文件。过程显示取决于原版 Runs 提供的事件，新会话通过 WebSocket 接收思考和阶段说明。 [Hermes API Server](https://hermes-agent.nousresearch.com/docs/user-guide/features/api-server)
 
-多配置档案使用原生命令时，在每个 Hermes 档案的本地 `.env` 中分别设置 `API_SERVER_KEY`。连接器仍以 `HERMES_API_KEY` 访问默认档案，并可通过 `HERMES_API_KEYS` 读取其他档案的密钥，格式为 JSON 对象，例如 `{"finance":"独立密钥"}`；不要把这些密钥提交到 Git。未配置对应档案密钥时，原生命令请求会被拒绝。
+多配置档案使用 HTTP Runs 或移动投递插件提供的命令时，在每个 Hermes 档案的本地 `.env` 中分别设置 `API_SERVER_KEY`。连接器仍以 `HERMES_API_KEY` 访问默认档案，并可通过 `HERMES_API_KEYS` 读取其他档案的密钥，格式为 JSON 对象，例如 `{"finance":"独立密钥"}`；不要把这些密钥提交到 Git。Canonical 网关命令使用当前会话的网关权限。
 
 启用移动端收件箱投递时，在应用服务的 `.env` 中设置独立的 `INBOX_DELIVERY_TOKEN`。在运行 Hermes 的主机或容器里安装插件，并配置从该环境可访问的 `/internal/inbox/v1/deliveries` 地址。默认 Compose 的 BFF 监听回环地址，分容器部署可使用 HTTPS 反向代理并转发该路径。 [Hermes 投递插件](plugins/hermes-mobile-delivery/README.md)
 
@@ -165,13 +165,25 @@ pnpm typecheck
 
 图片和普通文件分别通过原版 Hermes 的 `image.attach_bytes` 和 `file.attach` 发送。使用反向代理时，请为消息提交请求允许至少 9 MiB 请求体，并将 `/internal/connector/v1/submissions/` 的 HTTPS 请求转发给 BFF。图片读取由 Hermes 和当前模型的视觉能力决定。
 
-Hermes 投递文件和消息时，`hermes_mobile:<session-id>` 会发送到指定 App 会话的消息列表，`hermes_mobile` 发送到收件箱。聊天时连接器会提供当前会话目标，让 Agent 优先在当前会话交付。纯文件可用 `hermes mobile-send --to hermes_mobile:<session-id> --file /tmp/report.md`；这里的 ID 为已绑定的 Hermes 会话 ID。升级 BFF、投递插件、连接器与 App 后生效。 [投递与文件命令](plugins/hermes-mobile-delivery/README.md#移动端收件箱)
+Hermes 投递文件和消息时，`hermes_mobile:<session-id>` 会发送到指定 App 会话的消息列表。`hermes_mobile` 使用档案的默认投递目标，初始为收件箱。`hermes_mobile:inbox` 始终投递到收件箱。聊天时连接器会提供当前会话目标，让 Agent 优先在当前会话交付。纯文件可用 `hermes mobile-send --to hermes_mobile:<session-id> --file /tmp/report.md`；这里的 ID 为已绑定的 Hermes 会话 ID。升级 BFF、投递插件、连接器与 App 后生效。 [投递与文件命令](plugins/hermes-mobile-delivery/README.md#移动端收件箱)
 
 点击会话标题右侧的「过程」开关，可以查看每条回复的思考、阶段说明和工具执行状态。开关在本次使用期间按话题记忆，默认关闭。能查看哪些过程取决于 Hermes 和模型实际提供的数据。
 
+打开聊天的「命令」菜单可查看当前连接能执行的命令。可用命令在前，不可用项在末尾显示原因，搜索后也按此顺序排列。Canonical 会话沿用官方 Web 和桌面客户端的网关接口。例如，`/compress --preview` 先预览压缩，`/undo 2` 撤回最近两轮上下文并将能还原的文本放回输入框，`/retry` 重新提交上一轮纯文本输入。`/new`（`/reset`）在原话题内重置 Hermes 上下文，App 保留已显示的消息。更新 BFF、Connector 和 App 后生效。[官方 Web 聊天命令](https://github.com/NousResearch/hermes-agent/blob/3b421578588243f920886e6fe79a6faa87ea026e/ui-tui/src/app/createSlashHandler.ts) · [官方桌面客户端会话命令](https://github.com/NousResearch/hermes-agent/blob/3b421578588243f920886e6fe79a6faa87ea026e/apps/desktop/src/app/session/hooks/use-prompt-actions/slash-session-commands.ts)
+
+按 Hermes 0.23.1 的内置目录统计，启用新版投递插件和控制台，且设备能力齐备时，新建 Canonical 会话在 iOS、Android 和 Web 均有 108 个可用顶层命令。旧 HTTP Runs 会话的目录共 90 项，其中 51 项可用。别名、子命令和自定义技能不单独计数。
+
+- `/branch` 在新话题接续当前会话。`/rewind` 按轮次浏览历史，`/rewind 2` 将第 2 轮带入编辑框，发送修改后的命令时才回退。`/rewind fork 2` 在另一个话题编辑该轮输入。
+- `/bg` 和 `/btw` 的结果回到发起话题。`/queue list` 显示排队项，菜单根据每条消息的网关权限提供编辑、取消或转交操作。`/journey` 浏览和编辑学习记录，`/worktree` 可查看、创建和切换当前会话的 Git 工作树。
+- `/update check` 查看主机升级条件。官方控制台允许更新的 Git 安装可在控制台所属档案用 `/update apply` 核对目标版本，确认后通过 `/update status` 查询结果。容器由主机更新。
+- `/handoff` 显示当前档案可接续的目标平台。通过 Hermes Mobile Delivery，或允许消息投递的 Canonical 网关，可向已设置的默认频道发出请求。`/handoff telegram` 向该频道发出接续请求，管理员在目标平台运行消息中的 `/resume --cross-room` 命令后完成切换。安装新版移动投递插件后，`/sethome` 将当前话题设为默认投递目标，`/sethome inbox` 恢复收件箱。
+- `/save` 将当前 App 话题已加载的消息和附件信息导出到设备。`/login` 通过所选档案的 Nous 设备码登录，依赖控制台管理连接。`/wake` 的前台唤醒、`/mouse`、`/battery` 和剪贴板命令按设备能力显示。在 iOS 和 Android 上，`/mouse` 控制外接鼠标中键拖动，滚轮由系统管理。现有安装需重新构建以启用原生鼠标、剪贴板和电量功能。
+
+`/goal`、`/plan`、`/learn` 等命令可让 Hermes 发起后续回合。App 聊天中显示这次调用的文字，连接器将 Hermes 生成的完整指令交给同一会话。
+
 聊天中的「浏览技能」从当前配置档案的原版技能目录读取。Webapp 接入使用 `/api/skills`，本机 CLI 接入使用会话的 `session.info.skills`。
 
-在话题中发送 `/model`，先选择服务商，再选择模型。菜单会显示当前 Hermes 配置档案下可用的服务商，并标记当前选项。等本轮回复完成后即可切换模型，新选择对当前话题的后续对话生效。
+在话题中发送 `/model`，先选择服务商，再选择模型。菜单会显示当前 Hermes 配置档案下可用的服务商，并标记当前选项。也可输入 `/model 模型名称 --provider 服务商`。等本轮回复完成后即可切换模型。选择「设为默认模型」时，连接器另通过当前配置档案的 Hermes 控制台保存默认值。
 
 在输入框上方点「思考强度」，可为当前话题选择档位，或恢复使用 Hermes 配置档案的默认设置。切换需要会话空闲，并且移动端、BFF 和连接器均已更新。HTTP Runs 使用支持 `model_options.reasoning_effort` 的 Hermes API；Canonical Gateway 使用支持 `reasoning` 操作的 `session.mutate`。各模型实际采用的档位由 Hermes 和服务商决定。
 

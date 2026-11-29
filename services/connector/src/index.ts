@@ -49,7 +49,13 @@ async function main(): Promise<void> {
   const spool = new Spool(path);
   let socket: WebSocket | undefined;
   const shutdown = new AbortController();
-  let serial = Promise.resolve();
+  let httpCommands = Promise.resolve();
+  const inFlight = new Set<Promise<void>>();
+  let queued = 0;
+  function track(task: Promise<void>): void {
+    inFlight.add(task);
+    void task.then(() => inFlight.delete(task), () => inFlight.delete(task));
+  }
   let flush: () => void = () => {};
   const stop = () => {
     shutdown.abort();
@@ -62,7 +68,7 @@ async function main(): Promise<void> {
   const receiveAttachments = attachmentReceiver(url, token, webapp, shutdown.signal);
   const nativeCommands = httpUrl && nativeApiKeys ? createNativeCommands(httpUrl, nativeApiKeys) : undefined;
   const canonical = new CanonicalConnector(webapp ?? process.env.HERMES_BIN ?? 'hermes',
-    spool, () => socket?.terminate(), downloadAttachment, receiveAttachments, nativeCommands);
+    spool, () => socket?.terminate(), downloadAttachment, receiveAttachments, nativeCommands, manage);
   const legacy = httpUrl && httpKey ? createHttpConnector({
     url: httpUrl, token: httpKey, spool, send: () => flush(), downloadAttachment, receiveAttachments, webapp, manage, nativeCommands,
   }) : undefined;
@@ -77,7 +83,7 @@ async function main(): Promise<void> {
       const peer = new WebSocket(url, {
         headers: { Authorization: `Bearer ${token}`, 'X-Hermes-Mobile-Topic-Query': '1', 'X-Hermes-Mobile-Reasoning': '1',
           'X-Hermes-Mobile-Attachments': '1', 'X-Hermes-Mobile-Native-Commands': '1',
-          ...(manage && { 'X-Hermes-Mobile-Management': '1' }) },
+          ...(manage && { 'X-Hermes-Mobile-Management': '1', 'X-Hermes-Mobile-Nous-Login': '1' }) },
         handshakeTimeout: 10_000, maxPayload: 1024 * 1024, perMessageDeflate: false,
       });
       socket = peer;
@@ -87,7 +93,6 @@ async function main(): Promise<void> {
       const eventIds = new Set<string>();
       const assigned = new Set<string>();
       const awaitingCreateAck = new Map<string, string>();
-      let queued = 0;
       let querying = 0;
       let managementPending = 0;
       let alive = true;
@@ -172,13 +177,13 @@ async function main(): Promise<void> {
           querying += 1;
           const backend = spool.transport(frame.topic_id) === 'http' ? legacy : canonical;
           const query = backend ? backend.query(frame) : Promise.reject(new QueryUnavailable());
-          void query.then((data) => {
+          track(query.then((data) => {
             const response: TopicQueryResult = { ...base, data };
             send(Buffer.byteLength(JSON.stringify(response)) <= 1024 * 1024
               ? response : { ...base, error: 'too_large' });
           }, (error: unknown) => {
             send({ ...base, error: error instanceof QueryUnavailable ? 'unavailable' : 'failed' } satisfies TopicQueryResult);
-          }).finally(() => { querying -= 1; });
+          }).finally(() => { querying -= 1; }));
           return;
         }
         if (frame.type === 'management_request') {
@@ -188,7 +193,7 @@ async function main(): Promise<void> {
             return;
           }
           managementPending += 1;
-          void manage(frame).then((reply) => { send(reply); }).catch(() => peer.terminate()).finally(() => { managementPending -= 1; });
+          track(manage(frame).then((reply) => { send(reply); }).catch(() => peer.terminate()).finally(() => { managementPending -= 1; }));
           return;
         }
         if (queued >= 256) {
@@ -200,9 +205,10 @@ async function main(): Promise<void> {
           if (binding?.profileRef === frame.profile_ref && binding.sessionId === frame.session_id) assigned.add(frame.topic_id);
         }
         queued += 1;
-        serial = serial.then(async () => {
+        const http = spool.transport(frame.topic_id) === 'http';
+        const run = async () => {
           if (current()) {
-            const backend = spool.transport(frame.topic_id) === 'http' ? legacy : canonical;
+            const backend = http ? legacy : canonical;
             if (backend) {
               await backend.command(frame, current);
             } else if (frame.kind !== 'watch' && spool.begin(frame.command_id, commandDigest(frame))) {
@@ -212,10 +218,13 @@ async function main(): Promise<void> {
             }
             flush();
           }
-        }).catch(() => {
+        };
+        const task = (http ? httpCommands.then(run) : run()).catch(() => {
           process.stderr.write('连接器无法处理 Hermes 命令，正在重新连接\n');
           peer.terminate();
         }).finally(() => { queued -= 1; });
+        if (http) httpCommands = task;
+        track(task);
       });
       await new Promise<void>((resolve) => peer.once('close', () => resolve()));
       clearInterval(pump);
@@ -230,7 +239,7 @@ async function main(): Promise<void> {
   } finally {
     canonical.close();
     legacy?.close();
-    await serial;
+    await Promise.allSettled(inFlight);
     spool.close();
     process.removeListener('SIGINT', stop);
     process.removeListener('SIGTERM', stop);

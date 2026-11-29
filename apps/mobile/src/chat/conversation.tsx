@@ -18,6 +18,9 @@ import { AssistantStreamBorder } from "./assistant-stream-border";
 import { sentImageSize, uploadImageUri } from "./attachment-content";
 import { pickAttachments } from "./attachments";
 import { AttachmentMenu, ComposerMenu, ReasoningMenu, reasoningLabels } from "./composer-menu";
+import { bindChatMouse, clientCommandName, clientUnavailableReason, matchingTopics, messageTime, runsOnDevice } from "./client-commands";
+import { BatteryLabel, changeDisplay, ClientCommandPanel, clipboardAttachment, copyResponse, deviceCommandAvailable, exportChat, type ClientPanel } from "./client-actions";
+import { NousLogin } from "./nous-login";
 import { ModelPicker } from "./model-picker";
 import { NativeCommandSheet } from "./native-command";
 import { MessageAttachments } from "./message-attachments";
@@ -51,7 +54,7 @@ const touchSize = Platform.OS === "android" ? 48 : 44;
 const compactTokens = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 const profileReasoningLabel = "跟随配置档案";
 
-function ComposerStatus({ status, reasoningLabel, compact }: { status?: SessionStatus; reasoningLabel: string; compact: boolean }) {
+function ComposerStatus({ status, reasoningLabel, compact, battery, busyMark }: { battery?: boolean; busyMark?: string; status?: SessionStatus; reasoningLabel: string; compact: boolean }) {
   const { colors } = useTheme();
   const { width } = useWindowDimensions();
   const visibleReasoning = width < 360 && reasoningLabel === profileReasoningLabel ? "默认" : reasoningLabel;
@@ -65,6 +68,8 @@ function ComposerStatus({ status, reasoningLabel, compact }: { status?: SessionS
   return (
     <View pointerEvents="none" accessible accessibilityLabel={`模型 ${status?.model ?? "未知"}，思考强度 ${reasoningLabel}，${context}${counts ? "，" + counts : ""}`}
       style={[chat.composerStatus, compact && chat.compactStatus]}>
+      {busyMark && <Text style={labelStyle}>{busyMark}</Text>}
+      {battery && <BatteryLabel />}
       <Text numberOfLines={1} ellipsizeMode="middle" maxFontSizeMultiplier={1}
         style={[labelStyle, chat.statusModel]}>{status?.model ?? "模型 —"}</Text>
       <Text numberOfLines={1} maxFontSizeMultiplier={1} style={labelStyle}>·</Text>
@@ -305,6 +310,8 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
     return { width: imagesOnly ? Math.min(messageWidth, sentImageSize + 2 * outgoingBubblePadding) : messageWidth };
   }
   const scroll = useRef<ComponentRef<typeof ScrollView>>(null);
+  const scrollTop = useRef(0);
+  const mouseDrag = useRef<{ pointer: number; from: number; offset: number } | undefined>(undefined);
   const pinned = useRef(!targetMessageId);
   const focusTarget = useRef(Boolean(targetMessageId));
   const messageOffsets = useRef(new Map<string, { rowTop: number; bubbleTop: number }>());
@@ -321,6 +328,9 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
     else userSubmissions.set(message.submission_id, message);
   }
   const controls = workspace.detail?.controls ?? [];
+  const display = workspace.displaySettings ?? {};
+  const nativeMouse = active && Platform.OS !== "web" && (display.mouse === "buttons" || display.mouse === "all");
+  useEffect(() => { mouseDrag.current = undefined; }, [nativeMouse, id]);
   const { entries, unplaced } = transcriptOrder(messages, controls, userSubmissions);
   const lastEntry = entries.at(-1);
   const startsPendingGroup = !lastEntry || "control_id" in lastEntry || lastEntry.role !== "user";
@@ -387,6 +397,13 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
   }
 
   useEffect(() => {
+    if (!active || Platform.OS !== "web" || !display.mouse) return;
+    // React Native types the platform-dependent node as a numeric native handle.
+    const element: unknown = scroll.current?.getScrollableNode();
+    if (typeof HTMLElement !== "undefined" && element instanceof HTMLElement) return bindChatMouse(element, display.mouse, stopFollowing);
+  }, [active, display.mouse]);
+
+  useEffect(() => {
     submissionAnchor.current = undefined;
     focusTarget.current = Boolean(targetMessageId);
     pinned.current = !targetMessageId;
@@ -406,7 +423,31 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
   return (
     <ScrollView
       ref={scroll}
-      contentContainerStyle={[chat.column, chat.transcript, minHeight !== undefined && { minHeight }]}
+      onPointerDownCapture={nativeMouse ? (event) => {
+        const { pointerType, button, pointerId, clientY } = event.nativeEvent;
+        if (pointerType !== "mouse" || button !== 1) return;
+        mouseDrag.current = { pointer: pointerId, from: clientY, offset: scrollTop.current };
+        const element = event.currentTarget as unknown as { setPointerCapture?: (id: number) => void };
+        element.setPointerCapture?.(pointerId);
+        stopFollowing();
+        event.stopPropagation();
+      } : undefined}
+      onPointerMoveCapture={nativeMouse ? (event) => {
+        const { pointerId, pointerType, buttons, clientY } = event.nativeEvent;
+        const drag = mouseDrag.current;
+        if (!drag || drag.pointer !== pointerId || pointerType !== "mouse") return;
+        if (!(buttons & 4)) { mouseDrag.current = undefined; return; }
+        const y = Math.max(0, drag.offset + drag.from - clientY);
+        scroll.current?.scrollTo({ y, animated: false });
+        event.stopPropagation();
+      } : undefined}
+      onPointerUpCapture={nativeMouse ? (event) => {
+        if (mouseDrag.current?.pointer === event.nativeEvent.pointerId) mouseDrag.current = undefined;
+      } : undefined}
+      onPointerCancelCapture={nativeMouse ? (event) => {
+        if (mouseDrag.current?.pointer === event.nativeEvent.pointerId) mouseDrag.current = undefined;
+      } : undefined}
+      contentContainerStyle={[chat.column, chat.transcript, display.density && { gap: 3 }, minHeight !== undefined && { minHeight }]}
       keyboardShouldPersistTaps="handled"
       refreshControl={
         <RefreshControl
@@ -431,6 +472,7 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
       onScrollBeginDrag={stopFollowing}
       {...(Platform.OS === "web" && { onWheel: stopFollowing, onTouchMove: stopFollowing })}
       onScroll={({ nativeEvent: { contentSize, layoutMeasurement, contentOffset } }) => {
+        scrollTop.current = contentOffset.y;
         const anchor = submissionAnchor.current;
         if (!focusTarget.current && !anchor?.following) {
           const aboveSentMessage = anchor?.lastScroll && contentOffset.y < anchor.lastScroll.y - 1;
@@ -464,7 +506,8 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
       {entries.map((message, index) => {
         if ("control_id" in message) return renderControl(message);
         const outgoing = message.role === "user";
-        const process = !outgoing ? message.process : undefined;
+        if (display.focus && !outgoing && message.status === "streaming") return null;
+        const process = !outgoing && !display.focus ? message.process : undefined;
         const warning = !outgoing ? message.reply_status?.warning : undefined;
         const review = !outgoing ? message.reply_status?.review_summary : undefined;
         const submittedMessage = message.submission_id ? userSubmissions.get(message.submission_id) : undefined;
@@ -483,7 +526,8 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
             onLayout={({ nativeEvent }) => recordMessageLayout(message.message_id, nativeEvent.layout.y,
               outgoing ? message.submission_id : undefined, startGroup ? messageGroupSpacing : 0)}
             style={chat.messageGroup}>
-            <View style={[chat.message, outgoing ? [chat.outgoing, { maxWidth: messageWidth }] : chat.incoming, startGroup && chat.startGroup]}>
+            <View style={[chat.message, outgoing ? [chat.outgoing, { maxWidth: messageWidth }] : chat.incoming, startGroup && !display.density && chat.startGroup]}>
+              {display.timestamps && !!messageTime(message) && <Text style={styles.caption}>{messageTime(message)}</Text>}
               {!!process?.length && <ProcessTimeline steps={process} final={message.status === "final"} />}
               {!!warning && <Notice>{warning}</Notice>}
               {(!!message.text || !!message.attachments?.length) && (
@@ -548,7 +592,7 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
 
 export function Conversation({
   id, topic, newProfileId, workspace, session, draft, onDraftChange, attachments, onAttachmentsChange,
-  settingsOpen, onCloseSettings, targetMessageId, settingsNavigation, applicationSettings, renderTranscript, paging = false, onSwitchBlockedChange,
+  settingsOpen, onCloseSettings, targetMessageId, settingsNavigation, applicationSettings, renderTranscript, paging = false, onSwitchBlockedChange, onOpenTopic, onExitChat,
 }: {
   id: string;
   topic?: Topic;
@@ -565,6 +609,8 @@ export function Conversation({
   renderTranscript?: (props: TranscriptProps) => ReactNode;
   paging?: boolean;
   onSwitchBlockedChange?: (blocked: boolean) => void;
+  onOpenTopic?: (topicId: string, prefill?: string) => void;
+  onExitChat?: () => void;
   onDraftChange: (value: string) => void;
   onAttachmentsChange: (value: AttachmentUpload[]) => void;
 }) {
@@ -586,7 +632,14 @@ export function Conversation({
   const [picking, setPicking] = useState(false);
   const choosingAttachment = useRef(false);
   const [error, setError] = useState<string>();
-  const [modelPicker, setModelPicker] = useState(false);
+  const [clientPanel, setClientPanel] = useState<ClientPanel>();
+  const [login, setLogin] = useState(false);
+  const [redraw, setRedraw] = useState(0);
+  const [clientBusy, setClientBusy] = useState(false);
+  const clientInFlight = useRef(false);
+  const profileId = topic?.profile_id ?? newProfileId;
+
+  const [modelPicker, setModelPicker] = useState<boolean | string>(false);
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [commandNotice, setCommandNotice] = useState<string>();
   const [composerId, setComposerId] = useState(id);
@@ -607,10 +660,19 @@ export function Conversation({
     .sort((a, b) => a.created_at - b.created_at);
   const canWrite = !paging && (topic?.status === "ready" || (!!newProfileId && topic?.status !== "error"));
   const speech = useSpeechInput(id, canWrite && !picking, draft, onDraftChange);
+  const clientAvailable = useCallback((name: string) => {
+    if (name === "wake") return speech.available;
+    if (name === "login") return workspace.nous_login_supported === true && !!profileId;
+    if ((name === "paste" || name === "image") && workspace.attachments_supported !== true) return false;
+    if (["sessions", "resume", "clear", "topic"].includes(name)) return !!onOpenTopic && !!profileId;
+    if (name === "quit") return !!onExitChat;
+    return deviceCommandAvailable(name);
+  }, [speech.available, workspace.nous_login_supported, workspace.attachments_supported, profileId, onOpenTopic, onExitChat]);
   const canSend = canWrite && workspace.ready && !sending && !picking;
   const canControl = !paging && workspace.network === "online" && workspace.connector_online === true;
   const isModelCommand = !attachments.length && draft.trim().toLowerCase() === "/model";
   const isNativeCommand = /^\/[a-z0-9][a-z0-9_-]*(?:\s|$)/iu.test(draft.trim());
+  const canRunDraftCommand = canControl || runsOnDevice(draft);
   const activeSubmission = messages.find((message) => message.role === "user" && message.status === "streaming")?.submission_id;
   const running = Boolean(activeSubmission);
   const topicBusy = sending || pending.some((item) => !item.error) || messages.some((message) => message.role === "user" &&
@@ -621,7 +683,7 @@ export function Conversation({
   const reasoningBlocked = reasoningLegacy && (reasoningStatus !== undefined || reasoning !== null);
   const attachmentsBlocked = canControl && workspace.attachments_supported !== true;
   const sendDisabled = !canSend || (!draft.trim() && !attachments.length && !speech.busy) || (!!attachments.length && attachmentsBlocked)
-    || (isNativeCommand ? !canControl : reasoningBlocked);
+    || clientBusy || (isNativeCommand ? !canRunDraftCommand : reasoningBlocked);
   const speechVisible = !draft.length || speech.busy;
   const speechDisabled = !speechVisible || sending || speech.state === "stopping" || (!speech.busy && (!canWrite || picking || openingSkills));
   const attachmentDisabled = !canWrite || picking || sending || attachments.length >= MAX_ATTACHMENTS;
@@ -635,7 +697,7 @@ export function Conversation({
   const reportedEffort = !reasoningBlocked && !reasoningStatus ? sessionStatus?.reasoning_effort : undefined;
   const currentProfile = workspace.profiles.find((item) => item.profile_id === (topic?.profile_id ?? newProfileId));
   const switchBlocked = speech.busy || picking || sending || recovering || openingSkills || !!nativeCommand
-    || settingsOpen || !!menu || modelPicker;
+    || settingsOpen || !!menu || !!modelPicker || !!clientPanel || clientBusy || login;
   useEffect(() => {
     onSwitchBlockedChange?.(switchBlocked);
     return () => onSwitchBlockedChange?.(false);
@@ -732,7 +794,7 @@ export function Conversation({
     setMenu(undefined);
     setError(undefined);
     try {
-      if (newProfileId && topic?.status !== "ready") await workspace.prepareTopic(id, newProfileId);
+      if (canControl && newProfileId && topic?.status !== "ready") await workspace.prepareTopic(id, newProfileId);
       setMenu(kind);
     } catch (failure) {
       haptic("error");
@@ -740,29 +802,105 @@ export function Conversation({
     } finally {
       setOpeningSkills(false);
     }
-  }, [id, newProfileId, openingSkills, setError, setMenu, setOpeningSkills, topic, workspace]);
+  }, [canControl, id, newProfileId, openingSkills, setError, setMenu, setOpeningSkills, topic, workspace]);
 
-  const runCommand = useCallback((command: string) => {
-    if (!canControl || commandOpen.current) return;
+  async function runClient(name: string, args: string, raw: string) {
+    if (!clientAvailable(name)) throw new Error(clientUnavailableReason(name));
+    if (["clear", "history", "redraw", "palette", "image", "paste", "quit", "login"].includes(name) && args) {
+      throw new Error("/" + name + " 在 App 中请不带参数执行。");
+    }
+    if (name === "clear" || (name === "topic" && args === "new")) {
+      alert("清屏并新建会话", "将打开一个新的 Hermes 会话，原话题可以从列表中恢复。", [
+        { text: "取消", style: "cancel" }, { text: "新建", onPress: () => {
+          const newId = randomUUID();
+          if (clientInFlight.current || !profileId) return;
+          clientInFlight.current = true; setClientBusy(true);
+          void workspace.prepareTopic(newId, profileId).then(() => onOpenTopic?.(newId))
+            .catch((failure: unknown) => setError(failure instanceof Error ? failure.message : "无法新建会话。"))
+            .finally(() => { clientInFlight.current = false; setClientBusy(false); });
+        } },
+      ]);
+    } else if (name === "resume" || name === "sessions" || (name === "topic" && args === "list")) {
+      const query = name === "topic" ? "" : args;
+      const rows = matchingTopics(workspace.topics, profileId, query);
+      const exact = rows.filter((row) => row.topic_id === query || row.title.toLowerCase() === query.toLowerCase());
+      if (query && exact.length === 1) onOpenTopic?.(exact[0].topic_id);
+      else setClientPanel({ name: "sessions", args: query });
+    } else if (name === "topic") {
+      if (args && args !== "id") throw new Error("App 话题支持 list、new 和 id。");
+      setClientPanel({ name: "topic", args: "" });
+    } else if (name === "prompt") {
+      setClientPanel({ name, args: args || (draft.trim() === raw.trim() ? "" : draft) });
+    } else if (name === "history" || ((!args) && (name === "save" || name === "skin" || name === "indicator"))) {
+      setClientPanel({ name, args });
+    } else if (name === "save") {
+      if (!workspace.detail || workspace.detail.topic.topic_id !== id) throw new Error("请等聊天记录加载完成后导出。");
+      setCommandNotice(await exportChat(workspace.detail.messages, workspace.detail.topic.title, args));
+    } else if (name === "copy") setCommandNotice(await copyResponse(workspace.detail?.messages ?? [], args));
+    else if (name === "paste") {
+      if (attachmentsBlocked) throw new Error("当前连接器不支持图片附件。");
+      onAttachmentsChange([...attachments, await clipboardAttachment(attachments)]);
+    } else if (name === "image") {
+      if (attachmentsBlocked) throw new Error("当前连接器不支持图片附件。");
+      await addAttachments("image");
+    } else if (name === "redraw") setRedraw((value) => value + 1);
+    else if (name === "palette") await openMenu("commands");
+    else if (name === "quit") onExitChat?.();
+    else if (name === "login") setLogin(true);
+    else if (name === "wake") {
+      if (args === "status") setCommandNotice(speech.wake ? "前台语音唤醒已开启。" : "前台语音唤醒已关闭。");
+      else if (args === "off" || (!args && speech.wake)) speech.cancel();
+      else if (args === "on" || !args) {
+        if (!speech.wake) await speech.start(draft.trim() === raw.trim() ? "" : draft);
+      } else throw new Error("请选择 on、off 或 status。");
+    }
+    else setCommandNotice(await changeDisplay(name, args, workspace.displaySettings ?? {}, workspace.setDisplaySettings));
+  }
+
+  function runCommand(command: string) {
+    if (commandOpen.current || paging) return;
+    if (!canControl && !runsOnDevice(command)) { setError("请连接 Hermes 后执行此命令。"); return; }
     setMenu(undefined);
     setError(undefined);
     setCommandNotice(undefined);
+    setClientPanel(undefined);
     const name = command.trim().toLowerCase();
+    const match = /^\/([a-z0-9_-]+)(?:[ \t]+([\s\S]*))?$/iu.exec(command.trim());
+    const local = match && clientCommandName(match[1]);
+    if (local) {
+      if (clientInFlight.current) return;
+      clientInFlight.current = true; setClientBusy(true);
+      void runClient(local, match[2]?.trim() ?? "", command)
+        .catch((failure: unknown) => setError(failure instanceof Error ? failure.message : "命令未完成。"))
+        .finally(() => { clientInFlight.current = false; setClientBusy(false); });
+      return;
+    }
     if (name === "/stop") {
       void stop();
     } else if (name === "/skills") {
       void openMenu("skills");
-    } else if (name === "/model") {
-      setModelPicker(true);
-    } else if (name === "/reasoning") {
+    } else if (/^\/model(?:\s|$)/u.test(name)) {
+      setModelPicker(name === "/model" ? true : command);
+    } else if (name === "/reasoning" && workspace.reasoning_supported === true) {
       setMenu("reasoning");
     } else {
       commandOpen.current = true;
       setNativeCommand({ command, requestId: randomUUID() });
     }
-  }, [canControl, openMenu, setCommandNotice, setError, setMenu, setModelPicker, setNativeCommand, stop]);
+  }
 
-  const send = useCallback(async () => {
+  async function enqueueText(text: string) {
+    const submissionId = randomUUID();
+    await workspace.enqueue({ submission_id: submissionId, topic_id: id, text, created_at: Date.now(),
+      ...(attachments.length && { attachments }),
+      ...(newProfileId && { profile_id: newProfileId }) });
+    onDraftChange("");
+    if (attachments.length) onAttachmentsChange([]);
+    setCommandNotice(undefined);
+    transcript.current?.focusSubmission(id, submissionId);
+  }
+
+  async function send() {
     if (enqueueing.current || sendDisabled) return;
     enqueueing.current = true;
     setSending(true);
@@ -772,7 +910,7 @@ export function Conversation({
       if (finalDraft === null) return;
       const text = finalDraft.trim();
       const native = /^\/[a-z0-9][a-z0-9_-]*(?:\s|$)/iu.test(text);
-      if ((!text && !attachments.length) || (native ? !canControl : reasoningBlocked)) return;
+      if ((!text && !attachments.length) || (native ? !canControl && !runsOnDevice(text) : reasoningBlocked)) return;
       if (native && attachments.length) {
         setError("命令不能附带文件，请先移除附件。");
         return;
@@ -780,19 +918,14 @@ export function Conversation({
       haptic(native ? "light" : "medium");
       if (native) {
         Keyboard.dismiss();
-        if (newProfileId && topic?.status !== "ready") await workspace.prepareTopic(id, newProfileId);
+        if (!clientCommandName(text.slice(1).split(/\s+/u, 1)[0]) && newProfileId && topic?.status !== "ready") {
+          await workspace.prepareTopic(id, newProfileId);
+        }
         runCommand(finalDraft.trimStart());
         onDraftChange("");
         return;
       }
-      const submissionId = randomUUID();
-      await workspace.enqueue({ submission_id: submissionId, topic_id: id, text, created_at: Date.now(),
-        ...(attachments.length && { attachments }),
-        ...(newProfileId && { profile_id: newProfileId }) });
-      onDraftChange("");
-      if (attachments.length) onAttachmentsChange([]);
-      setCommandNotice(undefined);
-      transcript.current?.focusSubmission(id, submissionId);
+      await enqueueText(text);
     } catch (failure) {
       haptic("error");
       setError(failure instanceof Error ? failure.message : "无法保存消息。");
@@ -800,8 +933,7 @@ export function Conversation({
       enqueueing.current = false;
       setSending(false);
     }
-  }, [attachments, canControl, id, newProfileId, onAttachmentsChange, onDraftChange, reasoningBlocked, runCommand,
-    sendDisabled, setCommandNotice, setError, setSending, speech, topic, workspace]);
+  }
 
   function selectSkill(skill: Skill) {
     setMenu(undefined);
@@ -809,6 +941,7 @@ export function Conversation({
   }
 
   const modelSelection = modelPicker && <ModelPicker
+    command={typeof modelPicker === "string" ? modelPicker : undefined}
     embedded={settingsOpen}
     profileLabel={currentProfile ? profileLabel(currentProfile) : undefined}
     enabled={canControl && !topicBusy}
@@ -848,22 +981,37 @@ export function Conversation({
       ) : menu && menu !== "reasoning" && (
         <ComposerMenu kind={menu} id={id} call={workspace.call}
           profile={workspace.profiles.find((item) => item.profile_id === (topic?.profile_id ?? newProfileId))?.label}
-          connected={canControl}
+          connected={canControl} clientAvailable={clientAvailable}
           reasoningSupported={workspace.reasoning_supported === true}
           onClose={() => setMenu(undefined)}
           onCommand={runCommand}
           onSkill={selectSkill} />
       )}
-      {nativeCommand && <NativeCommandSheet key={nativeCommand.requestId} {...nativeCommand} onOpenLink={openLink}
+      {clientPanel && <ClientCommandPanel key={clientPanel.name + ":" + clientPanel.args} panel={clientPanel} topic={topic}
+        messages={messages} topics={workspace.topics} profile={profileId} display={workspace.displaySettings ?? {}}
+        canCreateTopic={canControl} onClose={() => setClientPanel(undefined)} onSelectTopic={(next) => { setClientPanel(undefined); onOpenTopic?.(next); }}
+        onPrompt={(value) => { setClientPanel(undefined); onDraftChange(value); }}
+        onSubmitPrompt={async (value) => {
+          if (!canSend || reasoningBlocked || (attachments.length && attachmentsBlocked)) throw new Error("当前会话暂时不能发送消息。");
+          if (/^\/[a-z0-9][a-z0-9_-]*(?:\s|$)/iu.test(value.trim())) {
+            if (attachments.length) throw new Error("请移除附件后执行命令。");
+            if (!canControl && !runsOnDevice(value)) throw new Error("请连接 Hermes 后执行此命令。");
+            setClientPanel(undefined); runCommand(value.trimStart());
+          } else { await enqueueText(value.trim()); setClientPanel(undefined); }
+        }} onCommand={runCommand} />}
+      {login && profileId && <NousLogin key={profileId} profileId={profileId} call={workspace.call} onOpenLink={openLink} onClose={() => setLogin(false)} />}
+      {nativeCommand && <NativeCommandSheet key={nativeCommand.requestId} {...nativeCommand} onOpenLink={openLink} onPrefill={onDraftChange} onOpenTopic={onOpenTopic}
         onClose={() => { commandOpen.current = false; setNativeCommand(undefined); }}
-        onRequest={(requestId, command, signal, approval) => workspace.requestNativeCommand(id, requestId, command, signal, approval)} />}
-      {transcriptView}
+        onRequest={(requestId, command, signal, approval, confirmationId) => workspace.requestNativeCommand(id, requestId, command, signal, approval, confirmationId)} />}
+      <View key={redraw} style={styles.frame}>{transcriptView}</View>
       <View pointerEvents={paging ? "none" : "auto"} style={[chat.column, chat.composer, compactStatus && chat.compactComposer,
         { borderTopColor: colors.edge }]}>
         {(error ?? speech.error) && <Notice>{error ?? speech.error}</Notice>}
+        {speech.wake && <Action compact icon="stop" title={speech.wake === "waiting" ? "等待「嘿 Hermes」（一分钟） · 停止监听" : "正在听写 · 结束听写"}
+          onPress={() => { if (speech.wake === "waiting") speech.cancel(); else void speech.stop(); }} />}
         {commandNotice && <Text accessibilityLiveRegion="polite" style={styles.muted}>{commandNotice}</Text>}
         {isModelCommand && !canControl && <Text style={styles.muted}>连接 Hermes 后即可选择模型。</Text>}
-        {isNativeCommand && !isModelCommand && !canControl && <Text style={styles.muted}>连接 Hermes 后即可执行命令。</Text>}
+        {isNativeCommand && !isModelCommand && !canRunDraftCommand && <Text style={styles.muted}>连接 Hermes 后即可执行命令。</Text>}
         {reasoningBlocked && <Text accessibilityLiveRegion="polite" style={styles.muted}>更新 Hermes 连接器后可继续发送。</Text>}
         {!!attachments.length && attachmentsBlocked && <Notice>更新服务端和连接器后可发送附件。</Notice>}
         <ScrollView horizontal accessibilityLabel="会话操作" keyboardShouldPersistTaps="handled"
@@ -986,8 +1134,10 @@ export function Conversation({
             </Pressable>
           </Animated.View>}
         </View>
-        <ComposerStatus status={sessionStatus} reasoningLabel={reportedEffort ? reasoningLabels[reportedEffort] : reasoningLabel}
-          compact={compactStatus} />
+        {workspace.displaySettings?.statusbar !== false && <ComposerStatus status={sessionStatus}
+          battery={workspace.displaySettings?.battery} busyMark={running && workspace.displaySettings?.indicator
+            ? ({ ascii: "[...]", emoji: "⏳", kaomoji: "(・ω・)", unicode: "◌" })[workspace.displaySettings.indicator] : undefined} reasoningLabel={reportedEffort ? reasoningLabels[reportedEffort] : reasoningLabel}
+          compact={compactStatus} />}
       </View>
       {settingsOpen ? <SettingsDrawer busy={settingsBusy} canWrite={canWrite} reasoningLabel={reasoningLabel}
         settingsNavigation={settingsNavigation} applicationSettings={applicationSettings}

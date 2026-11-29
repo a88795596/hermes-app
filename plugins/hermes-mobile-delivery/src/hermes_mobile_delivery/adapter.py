@@ -65,7 +65,7 @@ def register_platform(ctx):
         token = get_env_value_prefer_dotenv("HERMES_MOBILE_INBOX_TOKEN") or ""
         path = Path(get_env_value_prefer_dotenv("HERMES_MOBILE_SPOOL_PATH")
                     or get_hermes_home() / "mobile-delivery" / "queue.sqlite3")
-        if (profile == allowed_profile and re.fullmatch(r"[0-9]{1,20}", target)
+        if (profile == allowed_profile and SESSION_ID.fullmatch(target)
                 and endpoint and re.fullmatch(r"[\x21-\x7e]+", token) and path.is_absolute()):
             return profile, target, endpoint, token, path
         return None
@@ -73,7 +73,8 @@ def register_platform(ctx):
     def env_enablement():
         configured = route()
         if configured:
-            return {"home_channel": {"chat_id": configured[1], "name": "Hermes 移动端收件箱"}}
+            inbox = configured[1].isdigit() or configured[1] == "inbox"
+            return {"home_channel": {"chat_id": configured[1], "name": "Hermes 移动端收件箱" if inbox else "Hermes 移动端会话"}}
         return None
 
     async def submit(chat_id, message, *, thread_id=None, media_files=None, file_name=None, gateway=False, notice_kind=None):
@@ -84,7 +85,9 @@ def register_platform(ctx):
         if not isinstance(message, str) or (not message.strip() and not media_files):
             return {"error": "投递到 Hermes 移动端的文本为空"}
         profile, _, endpoint, token, path = configured
-        session_id = None if chat_id == configured[1] else chat_id
+        # Older installations use a numeric home for the inbox. A /sethome
+        # destination can also be an actual topic, and must retain its ID.
+        session_id = None if chat_id == "inbox" or (chat_id == configured[1] and chat_id.isdigit()) else chat_id
         if session_id is None:
             notice_kind = None
         try:
@@ -213,7 +216,7 @@ def register_platform(ctx):
 
         async def get_chat_info(self, chat_id):
             configured = route()
-            name = "Hermes 移动端收件箱" if configured and chat_id == configured[1] else "Hermes 移动端会话"
+            name = "Hermes 移动端收件箱" if chat_id == "inbox" or (configured and chat_id == configured[1] and chat_id.isdigit()) else "Hermes 移动端会话"
             return {"name": name, "type": "channel", "chat_id": chat_id}
 
         async def send_or_update_status(self, chat_id, status_key, content, metadata=None):

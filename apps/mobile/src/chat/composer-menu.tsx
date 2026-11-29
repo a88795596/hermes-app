@@ -12,6 +12,8 @@ import { PageHeader } from "../ui/page-header";
 import { profileLabel } from "../ui/text";
 import { Action, CloseButton, Field, Icon, Notice, useTheme, type IconName } from "../ui/theme";
 
+import { appCommandCatalog, clientCommandName, runsOnDevice } from "./client-commands";
+
 const commandLabels: Record<string, string> = {
   help: "查看帮助", commands: "浏览原生命令", status: "查看会话状态", version: "查看 Hermes 版本",
   model: "选择模型", reasoning: "调整思考强度", stop: "停止执行", restart: "重启 Hermes 网关",
@@ -26,9 +28,20 @@ const commandLabels: Record<string, string> = {
   learn: "学习技能", cron: "管理定时任务", profile: "查看配置档案", whoami: "查看命令权限",
   update: "更新 Hermes", platform: "管理消息平台", sethome: "设置默认投递频道", voice: "设置语音模式",
   suggestions: "查看自动化建议", blueprint: "使用自动化模板", kanban: "管理协作看板",
+  plan: "编写计划", init: "生成项目说明", heartbeat: "设置定期提示", loop: "设置循环任务",
+  review: "审查当前工作", refine: "从会话中整理经验", debug: "生成诊断报告", curator: "管理技能维护",
+  toolsets: "查看工具集", platforms: "查看消息平台", topup: "查看充值方式", egress: "查看网络出口",
+  footer: "设置消息页脚", busy: "设置忙时输入", verbose: "调整工具进度显示", autoprune: "设置自动清理",
+  "codex-runtime": "选择 Codex 运行方式", start: "向平台确认启动", handoff: "转交会话到消息平台",
+  snapshot: "管理 Hermes 状态快照", discard: "清理中断的任务", pause: "暂停或恢复新任务",
+  bg: "在后台会话执行", btw: "在当前话题旁提问", rewind: "回到先前提问", worktree: "管理 Git 工作树",
+  journey: "查看学习历程", export: "导出配置档案", import: "导入配置档案", config: "查看当前配置",
+  subscription: "查看 Nous 订阅", tools: "管理工具", pet: "管理宠物", hatch: "生成宠物",
+  reload: "重新加载环境变量", browser: "管理浏览器连接", plugins: "管理已安装插件", logs: "查看网关日志",
 };
 
 function commandLabel(command: NativeCommand) {
+  if (clientCommandName(command.name)) return command.description;
   return Object.hasOwn(commandLabels, command.name) ? commandLabels[command.name] : command.description;
 }
 
@@ -267,34 +280,46 @@ function Skills({ call, path, onSelect }: {
   );
 }
 
-function Commands({ call, path, connected, reasoningSupported, onClose, onCommand }: {
+function Commands({ call, path, connected, reasoningSupported, clientAvailable, onClose, onCommand }: {
   call: ReturnType<typeof useWorkspace>["call"];
   path: string;
   connected: boolean;
   reasoningSupported: boolean;
+  clientAvailable?: (name: string) => boolean;
   onClose: () => void;
   onCommand: (command: string) => void;
 }) {
   const { colors, styles } = useTheme();
   const [attempt, setAttempt] = useState(0);
-  const [commands, setCommands] = useState<NativeCommand[]>();
+  const [serverCommands, setCommands] = useState<NativeCommand[]>();
   const [error, setError] = useState<string>();
   const [search, setSearch] = useState("");
   const [selected, setSelected] = useState<NativeCommand>();
   const [args, setArgs] = useState("");
   const [fastGlobal, setFastGlobal] = useState(false);
   const query = search.trim().toLowerCase();
+  const commands = connected ? serverCommands : clientAvailable && appCommandCatalog([], clientAvailable, false, Platform.OS !== "web")
+    .filter((entry) => entry.supported && runsOnDevice("/" + entry.name))
+    .map((entry) => entry.name === "topic" ? { ...entry, subcommands: ["list", "id"] } : entry);
+
+  function opensPicker(command: NativeCommand) {
+    return command.name === "model" || (command.name === "reasoning" && reasoningSupported);
+  }
+
+  function isAvailable(command: NativeCommand) {
+    return command.supported || opensPicker(command) || command.name === "stop" || command.name === "skills";
+  }
 
   useEffect(() => {
     if (!connected) return;
     const request = new AbortController();
     void call<NativeCommand[]>(path + "/commands", { signal: request.signal }).then((items) => {
-      if (!request.signal.aborted) setCommands(items);
+      if (!request.signal.aborted) setCommands(clientAvailable ? appCommandCatalog(items, clientAvailable, reasoningSupported, Platform.OS !== "web") : items);
     }, (failure: unknown) => {
       if (!request.signal.aborted) setError(failure instanceof Error ? failure.message : "无法加载原生命令目录。");
     });
     return () => request.abort();
-  }, [attempt, call, connected, path]);
+  }, [attempt, call, connected, path, clientAvailable, reasoningSupported]);
 
   function back() {
     setSelected(undefined);
@@ -305,7 +330,7 @@ function Commands({ call, path, connected, reasoningSupported, onClose, onComman
   const isFast = selected?.name === "fast";
   const preview = selected ? `/${selected.name}${args ? ` ${args}` : ""}${isFast && fastGlobal && args !== "status" ? " --global" : ""}` : "";
   const canExecute = isFast ? selected.supported && !!args : selected?.supported || !args.trim();
-  const content = !connected ? <Text style={styles.muted}>连接 Hermes 后可读取原生命令目录。</Text>
+  const content = !connected && !commands ? <Text style={styles.muted}>连接 Hermes 后可读取原生命令目录。</Text>
     : error ? <>
     <Notice>{error}</Notice>
     <Action title="重试" onPress={() => { setError(undefined); setAttempt((value) => value + 1); }} />
@@ -343,12 +368,12 @@ function Commands({ call, path, connected, reasoningSupported, onClose, onComman
   </> : <>
     <FlatList
       data={commands.filter((command) => [command.name, command.description, commandLabel(command), ...command.aliases]
-        .some((value) => value.toLowerCase().includes(query)))}
+        .some((value) => value.toLowerCase().includes(query)))
+        .sort((a, b) => Number(isAvailable(b)) - Number(isAvailable(a)))}
       style={menu.list} keyboardShouldPersistTaps="handled" keyExtractor={({ name }) => name}
       ListEmptyComponent={<Text style={styles.muted}>{query ? "暂无匹配的命令" : "Hermes 未返回内置命令。"}</Text>}
       renderItem={({ item }) => {
-        const picker = item.name === "model" || (item.name === "reasoning" && reasoningSupported);
-        const available = item.supported || picker || item.name === "stop" || item.name === "skills";
+        const available = isAvailable(item);
         const label = commandLabel(item);
         const reason = item.unavailable_reason || "当前会话暂不支持此原生命令。";
         return <Pressable accessibilityRole="button" accessibilityLabel={`/${item.name} ${label}`}
@@ -357,7 +382,8 @@ function Commands({ call, path, connected, reasoningSupported, onClose, onComman
           onPress={() => {
             if (!available) return;
             haptic("light");
-            if ((item.name === "fast" || item.args_hint || item.subcommands?.length) && !picker) {
+            if ((item.name === "fast" || item.args_hint || item.subcommands?.length) &&
+              (!opensPicker(item) || (item.name === "reasoning" && item.supported))) {
               setArgs(""); setFastGlobal(false); setSelected(item);
             }
             else onCommand(`/${item.name}`);
@@ -388,7 +414,7 @@ function Commands({ call, path, connected, reasoningSupported, onClose, onComman
 }
 
 export function ComposerMenu({
-  kind, id, call, profile, connected, reasoningSupported, onClose, onCommand, onSkill,
+  kind, id, call, profile, connected, reasoningSupported, clientAvailable, onClose, onCommand, onSkill,
 }: {
   kind: "commands" | "skills";
   id: string;
@@ -396,12 +422,13 @@ export function ComposerMenu({
   profile?: string;
   connected: boolean;
   reasoningSupported: boolean;
+  clientAvailable?: (name: string) => boolean;
   onClose: () => void;
   onCommand: (command: string) => void;
   onSkill: (skill: Skill) => void;
 }) {
   if (kind === "commands") return <Commands key={`${id}:${connected}`} call={call} path={`/topics/${id}`} connected={connected}
-    reasoningSupported={reasoningSupported} onClose={onClose} onCommand={onCommand} />;
+    reasoningSupported={reasoningSupported} clientAvailable={clientAvailable} onClose={onClose} onCommand={onCommand} />;
   return (
     <ComposerSheet title="技能" subtitle={profile ? profileLabel(profile) : undefined} onClose={onClose}>
       <Skills call={call} path={`/topics/${id}`} onSelect={onSkill} />

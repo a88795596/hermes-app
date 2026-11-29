@@ -262,6 +262,9 @@ class AdapterTest(unittest.TestCase):
         self.cli["setup_fn"](parser)
         cases = [
             ({}, [], None),
+            ({"HERMES_MOBILE_HOME_CHANNEL": "mobile_home"}, [], "mobile_home"),
+            ({"HERMES_MOBILE_HOME_CHANNEL": "mobile_home"}, ["--to", "hermes_mobile:inbox"], None),
+            ({"HERMES_MOBILE_HOME_CHANNEL": "inbox"}, [], None),
             ({"HERMES_SESSION_PLATFORM": "api_server", "HERMES_SESSION_CHAT_ID": "mobile_here"}, [], "mobile_here"),
             ({"HERMES_SESSION_PLATFORM": "api_server", "HERMES_SESSION_CHAT_ID": "another_session"}, [], None),
             ({"HERMES_SESSION_PLATFORM": "telegram", "HERMES_SESSION_CHAT_ID": "mobile_here"}, [], None),

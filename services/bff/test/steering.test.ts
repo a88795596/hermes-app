@@ -34,7 +34,7 @@ async function setup(t: TestContext) {
       else if (sql.startsWith("SELECT message_id, data FROM submissions")) {
         const submission = submissions.get(String(args[0]));
         rows = submission?.topic_id === args[1] ? [submission] : [];
-      } else if (sql.startsWith("SELECT data FROM messages")) rows = [...messages.values()].filter(({ topic_id }) => topic_id === args[0]);
+      } else if (sql.startsWith("SELECT created_at, data FROM messages")) rows = [...messages.values()].filter(({ topic_id }) => topic_id === args[0]);
       else if (sql.startsWith("SELECT data FROM controls")) rows = [];
       else if (sql.startsWith("INSERT INTO messages")) messages.set(String(args[0]), { topic_id: String(args[1]), data: args[2] as Message });
       else if (sql.startsWith("INSERT INTO submissions")) submissions.set(String(args[0]), {

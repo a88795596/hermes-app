@@ -123,7 +123,7 @@ async function harness(t: TestContext, replyStatus = 'resolved', runEvents?: Jso
     await connector.command(frame, () => true);
     return frames.find((frame) => frame.type === 'command_result' && frame.command_id === id);
   }
-  return { calls, frames, restart, command,
+  return { calls, frames, restart, command, manage: options.manage,
     setControls: (controls: JsonObject[]) => { pendingControls = controls; },
     status: () => {
       const frame = bridgeFrame(JSON.stringify({ type: 'topic_query', kind: 'status', request_id: randomUUID(),
@@ -402,13 +402,102 @@ test('Canonical Gateway 按话题绑定的会话和当前版本切换思考强�
     body: { provider: 'nous', model: 'example', global: true } }, () => true);
   const modelResult = JSON.parse(spool.command(modelId)!.result!);
   assert.equal(modelResult.status, 'error');
-  assert.match(modelResult.error, /HTTP Runs/);
+  assert.match(modelResult.error, /控制台连接/);
   assert.equal(mutations.length, 1);
 
   deferred = true;
   const deferredId = randomUUID();
   await connector.command({ ...command, command_id: deferredId }, () => true);
   assert.equal(JSON.parse(spool.command(deferredId)!.result!).status, 'unknown');
+});
+
+test('Canonical 默认模型保留会话和控制台两次原生确认，重试只执行未完成的步骤', async (t) => {
+  const profile = 'work';
+  const http = await harness(t, 'resolved', undefined, undefined, profile);
+  http.modelWrite(200, true);
+  const directory = mkdtempSync(join(tmpdir(), 'hermes-canonical-default-model-'));
+  const spool = new Spool(join(directory, 'connector.sqlite'));
+  const session_id = 'canonical-model';
+  const topic_id = randomUUID();
+  spool.begin(topic_id, 'create');
+  spool.finish(topic_id, {}, { topicId: topic_id, sessionId: session_id, profileId: profile, profileRef: profile });
+  const selection = { provider: 'custom:local', model: 'local-model' };
+  const nativeToken = 'a'.repeat(64);
+  const mutations: JsonObject[] = [];
+  let selected = 'original', deferred = false;
+  t.mock.method(Gateway, 'connect', async () => ({
+    connected: true, identity: { profileId: profile, authorityEpoch: '1' }, close() {},
+    async rpc(method: string, params: JsonObject) {
+      if (method === 'session.events.since') return { events: [], snapshot_required: false };
+      if (method === 'session.resume') return { session_id, stored_session_id: session_id, subscription_id: 'sub',
+        authority_epoch: 1, replay_epoch: 'replay', last_sequence: 0, revision: 4, execution_generation: 2,
+        running: false, pending: [], prompts: [] };
+      if (method === 'config.get') return { value: '1' };
+      if (method === 'model.options') return { provider: selection.provider, model: selected,
+        providers: [{ slug: selection.provider, name: '本地', models: ['original', selection.model] }] };
+      assert.equal(method, 'session.mutate');
+      assert.equal(params.session_id, session_id);
+      assert.equal(params.operation, 'model');
+      mutations.push(params.payload as JsonObject);
+      const receipt = { session_id, operation: 'model' };
+      if (deferred) return { ...receipt, status: 'deferred', model: selection.model };
+      if ((params.payload as JsonObject).confirm !== nativeToken) return { ...receipt, status: 'confirmation_required',
+        confirm: nativeToken, confirm_message: '会话需要确认费用' };
+      selected = selection.model;
+      return { ...receipt, ...selection };
+    },
+  }));
+  const connector = new CanonicalConnector('unused', spool, () => {}, async () => Buffer.alloc(0), undefined, undefined, http.manage);
+  t.after(() => { connector.close(); spool.close(); rmSync(directory, { recursive: true, force: true }); });
+  async function choose(confirm?: string, id = randomUUID(), model = selection.model) {
+    await connector.command({ type: 'command', kind: 'select_model', command_id: id, topic_id, session_id, profile_ref: profile,
+      body: { ...selection, model, global: true, ...(confirm && { confirm }) } }, () => true);
+    return JSON.parse(spool.command(id)!.result!);
+  }
+  const writes = () => http.calls.filter((call) => call.path.startsWith('/api/model/set'));
+  const sessionConfirmation = (await choose()).model_result;
+  assert.equal(sessionConfirmation.message, '会话需要确认费用');
+  assert.notEqual(sessionConfirmation.confirm, nativeToken);
+  assert.equal((await choose(nativeToken)).status, 'error');
+  assert.equal(writes().length, 0);
+  const second = randomUUID();
+  const saveConfirmation = (await choose(sessionConfirmation.confirm, second)).model_result;
+  assert.match(saveConfirmation.message, /当前会话模型已切换/);
+  assert.deepEqual((await choose(sessionConfirmation.confirm, second)).model_result, saveConfirmation);
+  assert.deepEqual(mutations, [selection, { ...selection, confirm: nativeToken }]);
+  assert.equal((await choose(sessionConfirmation.confirm)).status, 'error');
+  assert.equal((await choose(saveConfirmation.confirm, randomUUID(), 'original')).status, 'error');
+  const third = randomUUID();
+  assert.deepEqual((await choose(saveConfirmation.confirm, third)).model_result, { type: 'selected', selection, global: true });
+  assert.equal((await choose(saveConfirmation.confirm, third)).status, 'ok');
+  assert.equal((await choose(saveConfirmation.confirm)).status, 'error');
+  assert.equal(mutations.length, 2);
+  assert.deepEqual(writes(), [
+    { path: '/api/model/set?profile=work', body: { scope: 'main', ...selection } },
+    { path: '/api/model/set?profile=work', body: { scope: 'main', ...selection, confirm_expensive_model: true } },
+  ]);
+
+  const changedSession = (await choose()).model_result.confirm;
+  const changedDefault = (await choose(changedSession)).model_result.confirm;
+  selected = 'original';
+  assert.match((await choose(changedDefault)).error, /会话模型已变化/);
+  assert.equal(writes().length, 3);
+
+  http.modelWrite(503);
+  const first = (await choose()).model_result.confirm;
+  const failedId = randomUUID();
+  const failure = await choose(first, failedId);
+  assert.equal(failure.status, 'unknown');
+  assert.equal(failure.model_result, undefined);
+  assert.match(failure.error, /当前会话模型已切换/);
+  assert.deepEqual(await choose(first, failedId), failure);
+  assert.equal(writes().length, 4);
+
+  deferred = true;
+  const queued = await choose();
+  assert.equal(queued.status, 'error');
+  assert.match(queued.error, /排队/);
+  assert.equal(writes().length, 4);
 });
 
 test('HTTP Runs 与 Canonical 审批保留命令和说明，文件编辑仅投影标记', async (t) => {

@@ -7,22 +7,25 @@ import { Action, Notice, useTheme } from "../ui/theme";
 import { AnswerMarkdown } from "./answer-markdown";
 import { ComposerSheet } from "./composer-menu";
 
-export function NativeCommandSheet({ command, requestId, onRequest, onClose, onOpenLink }: {
+export function NativeCommandSheet({ command, requestId, onRequest, onClose, onOpenLink, onPrefill, onOpenTopic }: {
   command: string;
   requestId: string;
-  onRequest: (requestId: string, command: string, signal: AbortSignal, approval?: "once" | "always") =>
+  onRequest: (requestId: string, command: string, signal: AbortSignal, approval?: "once" | "always", confirmationId?: string) =>
     Promise<Exclude<NativeCommandRequest, { status: "pending" }>>;
   onClose: () => void;
   onOpenLink: (url: string) => void;
+  onOpenTopic?: (id: string, prefill?: string) => void;
+  onPrefill: (text: string) => void;
 }) {
   const { colors, styles } = useTheme();
   const [busy, setBusy] = useState(true);
+  const [branch, setBranch] = useState<{ topic_id: string; prefill?: string }>();
   const [output, setOutput] = useState<string>();
   const [error, setError] = useState<string>();
   const [retry, setRetry] = useState(false);
-  const [confirmation, setConfirmation] = useState<string>();
+  const [confirmation, setConfirmation] = useState<"once" | "always">();
   const awaitingApproval = useRef(false);
-  const attempt = useRef<{ requestId: string; approval?: "once" | "always" }>({ requestId });
+  const attempt = useRef<{ requestId: string; approval?: "once" | "always"; confirmationId?: string }>({ requestId });
   const pending = useRef<AbortController>(undefined);
 
   async function request(approval?: "once" | "always") {
@@ -30,7 +33,8 @@ export function NativeCommandSheet({ command, requestId, onRequest, onClose, onO
     if (approval) {
       if (!awaitingApproval.current) return;
       awaitingApproval.current = false;
-      attempt.current = { requestId: randomUUID(), approval };
+      attempt.current = { requestId: randomUUID(), approval,
+        ...(confirmation === "once" && { confirmationId: attempt.current.requestId }) };
       setConfirmation(undefined);
       setOutput(undefined);
     }
@@ -40,11 +44,14 @@ export function NativeCommandSheet({ command, requestId, onRequest, onClose, onO
     setError(undefined);
     setRetry(false);
     try {
-      const result = await onRequest(attempt.current.requestId, command, controller.signal, attempt.current.approval);
+      const result = await onRequest(attempt.current.requestId, command, controller.signal, attempt.current.approval, attempt.current.confirmationId);
       if (controller.signal.aborted) return;
       if (result.status === "ok") {
         setOutput(result.native_result.output);
-        setConfirmation(result.native_result.confirmation);
+        setBranch(result.native_result.branch);
+        if (result.native_result.prefill) onPrefill(result.native_result.prefill);
+        setConfirmation(result.native_result.confirmation === undefined ? undefined
+          : result.native_result.confirmation_once_only ? "once" : "always");
         awaitingApproval.current = result.native_result.confirmation !== undefined;
       } else {
         haptic(result.status === "unknown" ? "warning" : "error");
@@ -77,9 +84,10 @@ export function NativeCommandSheet({ command, requestId, onRequest, onClose, onO
     {output !== undefined && <ScrollView style={layout.output}>
       <AnswerMarkdown text={output || "命令已返回，无输出。"} onOpenLink={onOpenLink} />
     </ScrollView>}
+    {branch && onOpenTopic && <Action title="打开分支" primary onPress={() => { onClose(); onOpenTopic(branch.topic_id, branch.prefill); }} />}
     {confirmation !== undefined && <View style={styles.row}>
       <Action title="仅本次" primary disabled={busy} onPress={() => void request("once")} />
-      <Action title="始终允许" disabled={busy} onPress={() => void request("always")} />
+      {confirmation === "always" && <Action title="始终允许" disabled={busy} onPress={() => void request("always")} />}
       <Action title="取消" disabled={busy} onPress={() => { if (!pending.current) onClose(); }} />
     </View>}
   </ComposerSheet>;

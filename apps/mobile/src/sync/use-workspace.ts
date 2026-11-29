@@ -1,3 +1,4 @@
+import type { DisplaySettings } from "../chat/client-commands";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AppState } from "react-native";
 import { randomUUID } from "expo-crypto";
@@ -15,6 +16,7 @@ interface Directory {
   reasoning_supported?: boolean;
   attachments_supported?: boolean;
   native_commands_supported?: boolean;
+  nous_login_supported?: boolean;
 }
 
 export interface Pending {
@@ -38,6 +40,7 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
   const [cache, setCache] = useState<Cache>();
   const [directory, setDirectory] = useState(emptyDirectory);
   const [infiniteFlow, updateInfiniteFlow] = useState(false);
+  const [displaySettings, updateDisplaySettings] = useState<DisplaySettings>({});
   const [preferencesSaving, setPreferencesSaving] = useState(false);
   const preferenceWrite = useRef(false);
   const streamLoads = useRef(new Map<string, Promise<string>>());
@@ -93,10 +96,11 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
         await db.close();
         return;
       }
-      const [ended, savedPending, savedInfiniteFlow] = await Promise.all([
+      const [ended, savedPending, savedInfiniteFlow, savedDisplay] = await Promise.all([
         db.get<boolean>("session-ended"),
         db.list<Pending>("pending:"),
         db.get<boolean>("infinite-flow"),
+        db.get<DisplaySettings>("chat-display"),
       ]);
       if (ended) {
         revoked.current = true;
@@ -107,6 +111,7 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
       if (cancelled) return;
       setSessionEnded(Boolean(ended));
       updateInfiniteFlow(savedInfiniteFlow === true);
+      updateDisplaySettings(savedDisplay ?? {});
       setPending(savedPending);
       setCache(db);
     }).catch((failure: unknown) => {
@@ -262,7 +267,7 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
           call<Profile[]>("/profiles"),
           call<Topic[]>("/topics?include_archived=true"),
           call<InboxItem[]>("/inbox"),
-          call<Pick<Directory, "connector_online" | "reasoning_supported" | "attachments_supported" | "native_commands_supported">>("/status"),
+          call<Pick<Directory, "connector_online" | "reasoning_supported" | "attachments_supported" | "native_commands_supported" | "nous_login_supported">>("/status"),
         ]);
         if (!active.current || revoked.current) return;
         const next = { profiles, topics, inbox, ...status };
@@ -704,6 +709,12 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
   return {
     ...directory,
     infiniteFlow,
+    displaySettings,
+    setDisplaySettings: async (next: DisplaySettings) => {
+      if (!cache || revoked.current || signingOut.current) throw new Error("无法访问本地显示设置。");
+      await cache.set("chat-display", next);
+      if (active.current && !revoked.current) updateDisplaySettings(next);
+    },
     preferencesSaving,
     setInfiniteFlow,
     streamTopic,
@@ -734,9 +745,9 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
     answer,
     requestModel: (id: string, requestId: string, selection: ModelSelectionRequest | undefined, signal: AbortSignal) =>
       waitForRequest<Exclude<ModelRequest, { status: "pending" }>>(`/topics/${id}/model-requests`, requestId, selection, signal),
-    requestNativeCommand: async (id: string, requestId: string, command: string, signal: AbortSignal, approval?: "once" | "always") => {
+    requestNativeCommand: async (id: string, requestId: string, command: string, signal: AbortSignal, approval?: "once" | "always", confirmationId?: string) => {
       const result = await waitForRequest<Exclude<NativeCommandRequest, { status: "pending" }>>(
-        `/topics/${id}/command-requests`, requestId, { command, ...(approval && { approval }) }, signal,
+        `/topics/${id}/command-requests`, requestId, { command, ...(approval && { approval }), ...(confirmationId && { confirmation_id: confirmationId }) }, signal,
       );
       if (result.status === "ok" && result.native_result.confirmation === undefined) {
         await Promise.all([directoryLoad.current, detailLoads.current.get(id)]);

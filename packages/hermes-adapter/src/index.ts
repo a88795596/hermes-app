@@ -312,6 +312,7 @@ export type TurnOutcome = "completed" | "failed" | "cancelled" | "unknown";
 
 export function normalizeTurnOutcome(outcome: unknown, status?: unknown): TurnOutcome {
   switch (outcome) {
+    case "steered":
     case "completed": return "completed";
     case "failed": return "failed";
     case "interrupted":
