@@ -318,14 +318,22 @@ function Workspace({ params }: { params: WorkspaceParams }) {
       {workspace.profiles.length === 0 && <Text style={styles.muted}>暂无可用配置档案</Text>}
     </ScrollView>
   </ComposerSheet>;
+  const profilePosition = infiniteHome && profile && workspace.profiles.length > 1
+    ? `${workspace.profiles.findIndex((item) => item.profile_id === profile.profile_id) + 1} / ${workspace.profiles.length}` : undefined;
   const profileAvatar = <Pressable accessibilityRole="button" accessibilityLabel={`选择配置档案${profile ? `，${profileLabel(profile)}` : ""}`}
     accessibilityState={{ expanded: profilesExpanded, disabled: profileSwitchBlocked || paging }} disabled={profileSwitchBlocked || paging}
     onPress={() => { if (!profileSwitchBlocked && !paging) { haptic("light"); Keyboard.dismiss(); setProfilesExpanded(true); } }}
-    style={({ pressed }) => [layout.avatar, { backgroundColor: colors.tint }, pressed && styles.faded]}>
-    <Animated.View key={profile?.profile_id} entering={infiniteHome && !reduced ? FadeIn.duration(180) : undefined}
+    style={({ pressed }) => [layout.avatarButton, pressed && styles.faded]}>
+    <Animated.View key={profile?.profile_id} style={[layout.avatar, { backgroundColor: colors.tint }]}
+      entering={infiniteHome && !reduced ? FadeIn.duration(180) : undefined}
       exiting={infiniteHome && !reduced ? FadeOut.duration(140) : undefined}>
       <ProfileAvatar profile={profile} session={session} size={48} />
     </Animated.View>
+    {profilePosition && <View aria-hidden style={layout.profileDots}>
+      {workspace.profiles.length <= 7 ? workspace.profiles.map((item) => <View key={item.profile_id} style={[layout.profileDot,
+        { backgroundColor: item.profile_id === profile?.profile_id ? colors.accent : colors.edge }]} />)
+        : <Text style={[styles.caption, layout.profileCount]}>{profilePosition}</Text>}
+    </View>}
   </Pressable>;
 
   if (workspace.sessionEnded) {
@@ -365,30 +373,28 @@ function Workspace({ params }: { params: WorkspaceParams }) {
 
   if (chat) {
     const { id, newProfileId } = chat;
+    const headerTitle = infiniteHome ? <Animated.View key={profile?.profile_id}
+      entering={reduced ? undefined : FadeIn.duration(180)} exiting={reduced ? undefined : FadeOut.duration(140)}
+      accessible accessibilityRole="adjustable"
+      accessibilityLabel={profile ? `配置档案，${profileLabel(profile)}` : "配置档案"}
+      accessibilityValue={profilePosition ? { text: profilePosition } : undefined}
+      accessibilityActions={[{ name: "increment", label: "下一个配置档案" }, { name: "decrement", label: "上一个配置档案" }]}
+      onAccessibilityAction={({ nativeEvent }) => switchProfile(nativeEvent.actionName === "increment" ? 1 : -1)}>
+      <Text numberOfLines={1} style={[styles.heading, layout.profileName]}>{profile ? profileLabel(profile) : "Hermes"}</Text>
+    </Animated.View> : chatTitle;
     return (
       <View style={styles.frame}>
-        <PageHeader title={infiniteHome ? <Animated.View key={profile?.profile_id} style={layout.profileTitle}
-          entering={reduced ? undefined : FadeIn.duration(180)} exiting={reduced ? undefined : FadeOut.duration(140)}
-          accessible accessibilityRole="adjustable"
-          accessibilityLabel={profile ? `配置档案，${profileLabel(profile)}` : "配置档案"}
-          accessibilityActions={[{ name: "increment", label: "下一个配置档案" }, { name: "decrement", label: "上一个配置档案" }]}
-          onAccessibilityAction={({ nativeEvent }) => switchProfile(nativeEvent.actionName === "increment" ? 1 : -1)}>
-          <Text numberOfLines={1} style={[styles.heading, layout.profileName]}>{profile ? profileLabel(profile) : "Hermes"}</Text>
-          {workspace.profiles.length > 1 && <View style={layout.profileDots}>
-            {workspace.profiles.length <= 7 ? workspace.profiles.map((item) => <View key={item.profile_id} style={[layout.profileDot,
-              { backgroundColor: item.profile_id === profile?.profile_id ? colors.accent : colors.edge }]} />)
-              : <Text style={styles.caption}>{workspace.profiles.findIndex((item) => item.profile_id === profile?.profile_id) + 1} / {workspace.profiles.length}</Text>}
-          </View>}
-        </Animated.View> : chatTitle} leading={infiniteHome ? profileAvatar : <BackLink title={archived ? "已归档会话" : "话题列表"} onPress={goBack} />}
-          trailing={<Pressable accessibilityRole="button" accessibilityLabel="设置中心" accessibilityState={{ expanded: chatSettingsOpen, disabled: profileSwitchBlocked || paging }}
-            disabled={profileSwitchBlocked || paging}
-            onPress={() => { haptic("light"); Keyboard.dismiss(); setChatSettingsOpen(true); }}
-            style={({ pressed }) => [layout.backLink, pressed && styles.faded]}>
-            <Icon name="settings" size={22} color={colors.accent} />
-          </Pressable>} />
         <Conversation
           key={infiniteHome ? "infinite" : id}
           id={id}
+          renderHeader={(status) => <PageHeader title={headerTitle} subtitle={status}
+            leading={infiniteHome ? profileAvatar : <BackLink title={archived ? "已归档会话" : "话题列表"} onPress={goBack} />}
+            trailing={<Pressable accessibilityRole="button" accessibilityLabel="设置中心" accessibilityState={{ expanded: chatSettingsOpen, disabled: profileSwitchBlocked || paging }}
+              disabled={profileSwitchBlocked || paging}
+              onPress={() => { haptic("light"); Keyboard.dismiss(); setChatSettingsOpen(true); }}
+              style={({ pressed }) => [layout.backLink, pressed && styles.faded]}>
+              <Icon name="settings" size={22} color={colors.accent} />
+            </Pressable>} />}
           targetMessageId={id === params.topicId && typeof params.messageId === "string" ? params.messageId : undefined}
           topic={topic}
           newProfileId={newProfileId}
@@ -616,14 +622,15 @@ const layout = StyleSheet.create({
   brand: { flexShrink: 1 },
   grow: { flex: 1, minWidth: 0 },
   compose: { width: 48, height: 48, borderRadius: 12, alignItems: "center", justifyContent: "center" },
+  avatarButton: { alignItems: "center", gap: 2.5 },
   avatar: { width: 48, height: 48, borderRadius: 24, alignItems: "center", justifyContent: "center" },
   connectionSummary: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, minHeight: 48, maxWidth: "100%" },
   dot: { width: 8, height: 8, borderRadius: 4 },
   profileList: { flexGrow: 0, flexShrink: 1 },
-  profileTitle: { alignItems: "center", gap: 5 },
   profileName: { textAlign: "center" },
-  profileDots: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 5 },
-  profileDot: { width: 5, height: 5, borderRadius: 3 },
+  profileDots: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 2.5 },
+  profileDot: { width: 2.5, height: 2.5, borderRadius: 1.5 },
+  profileCount: { fontSize: 6.5, lineHeight: 9.5, includeFontPadding: false },
   updateNotes: { gap: 8 },
   ruledRow: { borderBottomWidth: StyleSheet.hairlineWidth, minHeight: 56 },
   address: { borderRadius: 12, paddingHorizontal: 16, marginTop: 8 },

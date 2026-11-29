@@ -8,7 +8,7 @@ function mount(file, name, props, speech, reduceMotion = true) {
   const dimensions = { width: 390, height: 844 };
   let cursor = 0;
   let requestSequence = 0;
-  const jsx = (type, props, key) => ["ConversationTranscript", "ComposerStatus"].includes(type?.name) ? type(props) : ({ type, props, key });
+  const jsx = (type, props, key) => ["ConversationTranscript", "ConversationStatus"].includes(type?.name) ? type(props) : ({ type, props, key });
   const exported = {};
   const source = ts.transpileModule(readFileSync(require.resolve(`../src/chat/${file}.tsx`), "utf8"), {
     compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS },
@@ -141,11 +141,14 @@ function conversation(enqueue, draft = "测试消息", { messages = [], workspac
     workspace: { ready: true, network: "online", connector_online: true, reasoning_supported: true, profiles: [], pending: [],
       detail: { messages }, enqueue, ...workspace },
     onDraftChange() {}, onAttachmentsChange() {},
+    renderHeader: (subtitle) => ({ type: "PageHeader", props: { subtitle } }),
     ...props,
   }, speech, reduceMotion);
 }
 
-test("输入框底部固定单行显示模型及上下文，长模型名可截断，缺少用量保留占位", () => {
+const headerStatus = (tree) => find(tree, (node) => node.type === "PageHeader").props.subtitle;
+
+test("会话顶栏显示模型、思考强度与上下文，长模型名可截断，缺少用量保留占位", () => {
   const model = "provider/very-long-model-name";
   for (const [usage, expected] of [
     [{ used: 32_000, max: 128_000 }, "上下文 25%"],
@@ -157,26 +160,26 @@ test("输入框底部固定单行显示模型及上下文，长模型名可截�
     const tree = conversation(async () => {}, "第一行\n第二行", {
       workspace: { sessionStatus: { topicId: "topic", status: { activity: "idle", model, context_usage: usage } } },
     }).render();
-    const footer = find(tree, (node) => node.props.accessible && node.props.accessibilityLabel?.includes(model));
-    assert.ok(footer, "读屏可读出完整模型和上下文");
-    const composer = find(tree, (node) => Array.isArray(node.props.children) && node.props.children.includes(footer));
-    const controls = composer.props.children.at(-2);
-    assert.ok(find(controls, (node) => node.props.accessibilityLabel === "消息"), "状态行必须在整个输入控件下方");
-    assert.ok(find(controls, (node) => node.props.accessibilityLabel === "发送"));
-    assert.equal(footer.props.pointerEvents, "none");
-    assert.equal(Object.assign({}, ...[footer.props.style].flat()).position, "absolute");
+    const status = headerStatus(tree);
+    assert.ok(status.props.accessibilityLabel.includes(model), "读屏可读出完整模型和上下文");
     for (const value of [model, "思考强度 跟随配置档案", expected]) {
-      const label = find(footer, (node) => node.type === "Text" && node.props.children === value);
+      const label = find(status, (node) => node.type === "Text" && node.props.children === value);
       assert.equal(label?.props.numberOfLines, 1, value);
     }
-    if (usage) assert.ok(footer.props.accessibilityLabel.includes(String(usage.used)));
+    if (usage) assert.ok(status.props.accessibilityLabel.includes(String(usage.used)));
+    if (usage?.max) assert.ok(find(status, (node) => node.props.children === (usage.used ? "32K/128K" : "0/128K")));
   }
   const previousScreen = conversation(async () => {}, "", { id: "previous",
     workspace: { sessionStatus: { topicId: "topic", status: { activity: "idle", model } } } }).render();
-  assert.ok(find(previousScreen, (node) => node.props.children === "模型 —"), "返回手势露出的旧页面不能显示新会话的模型");
+  assert.ok(find(headerStatus(previousScreen), (node) => node.props.children === "模型 —"), "返回手势露出的旧页面不能显示新会话的模型");
+  // 隐去顶栏，检查剩余会话区域里没有重复状态行。
+  const body = conversation(async () => {}, "草稿", { renderHeader: () => null }).render();
+  assert.ok(find(body, (node) => node.props.accessibilityLabel === "消息"));
+  assert.ok(findSend(body));
+  assert.equal(find(body, (node) => node.props.accessibilityLabel?.startsWith("模型 ")), undefined);
 });
 
-test("输入框下方显示本会话实际思考强度，兼容旧服务和未确认的切换", () => {
+test("会话顶栏显示本会话实际思考强度，兼容旧服务和未确认的切换", () => {
   for (const [topic, reported, label, supported = true] of [
     [{ reasoning_effort: "xhigh" }, "high", "高"],
     [{}, "low", "低"],
@@ -188,20 +191,30 @@ test("输入框下方显示本会话实际思考强度，兼容旧服务和未�
     const tree = conversation(async () => {}, "", { topic: { status: "ready", ...topic },
       workspace: { reasoning_supported: supported, sessionStatus: { topicId: "topic",
         status: { activity: "idle", reasoning_effort: reported } } } }).render();
-    const footer = find(tree, (node) => node.props.accessible && node.props.accessibilityLabel?.startsWith("模型 "));
-    assert.ok(footer.props.accessibilityLabel.includes("思考强度 " + label));
-    const text = find(footer, (node) => node.props.children === "思考强度 " + label);
+    const status = headerStatus(tree);
+    assert.ok(status.props.accessibilityLabel.includes("思考强度 " + label));
+    const text = find(status, (node) => node.props.children === "思考强度 " + label);
     assert.equal(text?.props.numberOfLines, 1, label);
   }
   const other = conversation(async () => {}, "", { id: "other", topic: { status: "ready", reasoning_effort: "low" },
     workspace: { sessionStatus: { topicId: "topic", status: { activity: "idle", reasoning_effort: "high" } } } }).render();
-  assert.ok(find(other, (node) => node.props.children === "思考强度 低"));
+  assert.ok(find(headerStatus(other), (node) => node.props.children === "思考强度 低"));
   const loading = conversation(async () => {}, "", { topic: undefined });
-  assert.ok(find(loading.render(), (node) => node.props.children === "思考强度 —"));
+  assert.ok(find(headerStatus(loading.render()), (node) => node.props.children === "思考强度 —"));
   loading.dimensions.width = 320;
-  const draft = loading.render({ newProfileId: "default" });
+  const draft = headerStatus(loading.render({ newProfileId: "default" }));
   assert.ok(find(draft, (node) => node.props.children === "思考强度 默认"));
-  assert.ok(find(draft, (node) => node.props.accessible && node.props.accessibilityLabel.includes("思考强度 跟随配置档案")));
+  assert.ok(draft.props.accessibilityLabel.includes("思考强度 跟随配置档案"));
+});
+
+test("顶栏状态遵循状态栏、电量和运行指示偏好", () => {
+  const screen = (displaySettings) => conversation(async () => {}, "", {
+    messages: [{ role: "user", status: "streaming", submission_id: "running" }], workspace: { displaySettings },
+  }).render();
+  assert.ok(!headerStatus(screen({ statusbar: false, battery: true, indicator: "emoji" })));
+  const status = headerStatus(screen({ battery: true, indicator: "emoji" }));
+  assert.ok(find(status, (node) => node.type === "BatteryLabel"));
+  assert.ok(find(status, (node) => node.props.children === "⏳"));
 });
 
 test("输入栏上方的图片草稿显示 100 × 100 缩略图，可单独移除并保留其他附件", () => {

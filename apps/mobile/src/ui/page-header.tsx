@@ -2,22 +2,25 @@ import { useState, type ReactNode } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { useTheme } from "./theme";
 
-export function PageHeader({ title, leading, trailing }: {
-  title: ReactNode; leading?: ReactNode; trailing?: ReactNode;
+export function PageHeader({ title, subtitle, leading, trailing }: {
+  title: ReactNode; subtitle?: ReactNode; leading?: ReactNode; trailing?: ReactNode;
 }) {
   const { styles } = useTheme();
   const [leadingWidth, setLeadingWidth] = useState(48);
   const [trailingWidth, setTrailingWidth] = useState(48);
-  const titleInset = Math.max(48, leadingWidth, trailingWidth) + 32;
+  const sideWidth = Math.max(48, leadingWidth, trailingWidth);
   return <View style={layout.header}>
     <View style={[layout.side, layout.leading]} onLayout={({ nativeEvent }) => setLeadingWidth(nativeEvent.layout.width)}>
       {leading}
     </View>
-    <View pointerEvents="box-none" style={[layout.title, { left: titleInset, right: titleInset }]}>
+    <View pointerEvents="box-none" style={subtitle ? [layout.titleWithSubtitle, {
+      marginStart: sideWidth - leadingWidth + 8, marginEnd: sideWidth - trailingWidth + 8,
+    }] : [layout.title, { left: sideWidth + 32, right: sideWidth + 32 }]}>
       {typeof title === "string"
         ? <Text accessibilityRole="header" accessibilityLabel={title} numberOfLines={1} ellipsizeMode="tail"
           style={[styles.heading, layout.titleText]}>{title}</Text>
         : title}
+      {subtitle}
     </View>
     <View style={[layout.side, layout.trailing]} onLayout={({ nativeEvent }) => setTrailingWidth(nativeEvent.layout.width)}>
       {trailing}
@@ -32,5 +35,6 @@ const layout = StyleSheet.create({
   leading: { alignItems: "flex-start" },
   trailing: { alignItems: "flex-end" },
   title: { position: "absolute", top: 4, bottom: 4, minWidth: 0, justifyContent: "center" },
+  titleWithSubtitle: { flex: 1, minWidth: 0, justifyContent: "center", gap: 2 },
   titleText: { fontSize: 18, lineHeight: 24, fontWeight: "700", textAlign: "center" },
 });

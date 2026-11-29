@@ -54,7 +54,9 @@ const touchSize = Platform.OS === "android" ? 48 : 44;
 const compactTokens = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 const profileReasoningLabel = "跟随配置档案";
 
-function ComposerStatus({ status, reasoningLabel, compact, battery, busyMark }: { battery?: boolean; busyMark?: string; status?: SessionStatus; reasoningLabel: string; compact: boolean }) {
+function ConversationStatus({ status, reasoningLabel, battery, busyMark }: {
+  status?: SessionStatus; reasoningLabel: string; battery?: boolean; busyMark?: string;
+}) {
   const { colors } = useTheme();
   const { width } = useWindowDimensions();
   const visibleReasoning = width < 360 && reasoningLabel === profileReasoningLabel ? "默认" : reasoningLabel;
@@ -64,21 +66,20 @@ function ComposerStatus({ status, reasoningLabel, compact, battery, busyMark }: 
   const percentLabel = percent === undefined ? undefined : percent > 0 && percent < 1 ? "<1%" : `${Math.round(percent)}%`;
   const context = !usage ? "上下文 —" : `上下文 ${estimate}${percentLabel ?? compactTokens.format(usage.used) + " tokens"}`;
   const counts = usage && `${usage.used}${usage.max ? " / " + usage.max : ""} tokens`;
-  const labelStyle = [chat.statusText, compact && chat.compactStatusText, { color: colors.muted }];
+  const labelStyle = [chat.statusText, { color: colors.muted }];
   return (
     <View pointerEvents="none" accessible accessibilityLabel={`模型 ${status?.model ?? "未知"}，思考强度 ${reasoningLabel}，${context}${counts ? "，" + counts : ""}`}
-      style={[chat.composerStatus, compact && chat.compactStatus]}>
+      style={chat.headerStatus}>
+      <Text numberOfLines={1} ellipsizeMode="middle" style={labelStyle}>{status?.model ?? "模型 —"}</Text>
+      <Text numberOfLines={1} style={labelStyle}>{`思考强度 ${visibleReasoning}`}</Text>
+      <View style={chat.contextUsage}>
+        <Text numberOfLines={1} style={labelStyle}>{context}</Text>
+        {usage?.max !== undefined && <Text numberOfLines={1} style={labelStyle}>
+          {`${compactTokens.format(usage.used)}/${compactTokens.format(usage.max)}`}
+        </Text>}
+      </View>
       {busyMark && <Text style={labelStyle}>{busyMark}</Text>}
       {battery && <BatteryLabel />}
-      <Text numberOfLines={1} ellipsizeMode="middle" maxFontSizeMultiplier={1}
-        style={[labelStyle, chat.statusModel]}>{status?.model ?? "模型 —"}</Text>
-      <Text numberOfLines={1} maxFontSizeMultiplier={1} style={labelStyle}>·</Text>
-      <Text numberOfLines={1} maxFontSizeMultiplier={1} style={labelStyle}>{`思考强度 ${visibleReasoning}`}</Text>
-      <Text numberOfLines={1} maxFontSizeMultiplier={1} style={labelStyle}>·</Text>
-      <Text numberOfLines={1} maxFontSizeMultiplier={1} style={labelStyle}>{context}</Text>
-      {usage?.max !== undefined && <Text numberOfLines={1} maxFontSizeMultiplier={1} style={labelStyle}>
-        {`${compactTokens.format(usage.used)}/${compactTokens.format(usage.max)}`}
-      </Text>}
     </View>
   );
 }
@@ -592,7 +593,7 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
 
 export function Conversation({
   id, topic, newProfileId, workspace, session, draft, onDraftChange, attachments, onAttachmentsChange,
-  settingsOpen, onCloseSettings, targetMessageId, settingsNavigation, applicationSettings, renderTranscript, paging = false, onSwitchBlockedChange, onOpenTopic, onExitChat,
+  settingsOpen, onCloseSettings, targetMessageId, settingsNavigation, applicationSettings, renderHeader, renderTranscript, paging = false, onSwitchBlockedChange, onOpenTopic, onExitChat,
 }: {
   id: string;
   topic?: Topic;
@@ -606,6 +607,7 @@ export function Conversation({
   onCloseSettings: () => void;
   settingsNavigation?: React.ReactNode;
   applicationSettings?: React.ReactNode;
+  renderHeader?: (status: ReactNode) => ReactNode;
   renderTranscript?: (props: TranscriptProps) => ReactNode;
   paging?: boolean;
   onSwitchBlockedChange?: (blocked: boolean) => void;
@@ -617,7 +619,7 @@ export function Conversation({
   const { colors, styles } = useTheme();
   const { alert } = useAlert();
   const reduced = useReduceMotion();
-  const { top: safeAreaTop, bottom: safeAreaBottom = 0 } = useSafeAreaInsets();
+  const { top: safeAreaTop } = useSafeAreaInsets();
   const [sending, setSending] = useState(false);
   const [recovering, setRecovering] = useState(false);
   const recoveryInFlight = useRef(false);
@@ -626,7 +628,6 @@ export function Conversation({
   const enqueueing = useRef(false);
   const [stopping, setStopping] = useState(false);
   const [draftFocused, setDraftFocused] = useState(false);
-  const compactStatus = safeAreaBottom < 20 || draftFocused;
   const [sendFocused, setSendFocused] = useState(false);
   const [menu, setMenu] = useState<"commands" | "skills" | "reasoning" | "attachments">();
   const [picking, setPicking] = useState(false);
@@ -976,6 +977,10 @@ export function Conversation({
   return (
     <KeyboardAvoidingView style={styles.frame} behavior={Platform.OS === "web" ? undefined : "padding"}
       keyboardVerticalOffset={safeAreaTop}>
+      {renderHeader?.(workspace.displaySettings?.statusbar !== false && <ConversationStatus status={sessionStatus}
+        reasoningLabel={reportedEffort ? reasoningLabels[reportedEffort] : reasoningLabel}
+        battery={workspace.displaySettings?.battery} busyMark={running && workspace.displaySettings?.indicator
+          ? ({ ascii: "[...]", emoji: "⏳", kaomoji: "(・ω・)", unicode: "◌" })[workspace.displaySettings.indicator] : undefined} />)}
       {menu === "attachments" ? (
         <AttachmentMenu busy={picking} onClose={() => setMenu(undefined)} onPick={(kind) => void addAttachments(kind)} />
       ) : menu && menu !== "reasoning" && (
@@ -1004,8 +1009,7 @@ export function Conversation({
         onClose={() => { commandOpen.current = false; setNativeCommand(undefined); }}
         onRequest={(requestId, command, signal, approval, confirmationId) => workspace.requestNativeCommand(id, requestId, command, signal, approval, confirmationId)} />}
       <View key={redraw} style={styles.frame}>{transcriptView}</View>
-      <View pointerEvents={paging ? "none" : "auto"} style={[chat.column, chat.composer, compactStatus && chat.compactComposer,
-        { borderTopColor: colors.edge }]}>
+      <View pointerEvents={paging ? "none" : "auto"} style={[chat.column, chat.composer, { borderTopColor: colors.edge }]}>
         {(error ?? speech.error) && <Notice>{error ?? speech.error}</Notice>}
         {speech.wake && <Action compact icon="stop" title={speech.wake === "waiting" ? "等待「嘿 Hermes」（一分钟） · 停止监听" : "正在听写 · 结束听写"}
           onPress={() => { if (speech.wake === "waiting") speech.cancel(); else void speech.stop(); }} />}
@@ -1056,7 +1060,7 @@ export function Conversation({
           </ScrollView>
         )}
         <View style={chat.composerControls}>
-          <View style={[chat.composerRow, compactStatus && chat.compactComposerRow,
+          <View style={[chat.composerRow,
             { backgroundColor: colors.secondary, borderColor: draftFocused ? colors.accent : colors.edge }]}>
             {speech.state === "recording" && <AssistantStreamBorder variant="composer" />}
             <Pressable accessibilityRole="button" accessibilityLabel="添加附件"
@@ -1105,7 +1109,7 @@ export function Conversation({
             pointerEvents={speechVisible ? "auto" : "none"}
             accessibilityElementsHidden={!speechVisible}
             importantForAccessibility={speechVisible ? "auto" : "no-hide-descendants"}
-            style={[chat.speechButton, compactStatus && chat.compactSpeechButton, {
+            style={[chat.speechButton, {
               transitionProperty: ["width", "marginLeft", "opacity", "transform"],
               transitionDuration: reduced ? 0 : 360,
               transitionTimingFunction: "ease-in-out",
@@ -1134,10 +1138,6 @@ export function Conversation({
             </Pressable>
           </Animated.View>}
         </View>
-        {workspace.displaySettings?.statusbar !== false && <ComposerStatus status={sessionStatus}
-          battery={workspace.displaySettings?.battery} busyMark={running && workspace.displaySettings?.indicator
-            ? ({ ascii: "[...]", emoji: "⏳", kaomoji: "(・ω・)", unicode: "◌" })[workspace.displaySettings.indicator] : undefined} reasoningLabel={reportedEffort ? reasoningLabels[reportedEffort] : reasoningLabel}
-          compact={compactStatus} />}
       </View>
       {settingsOpen ? <SettingsDrawer busy={settingsBusy} canWrite={canWrite} reasoningLabel={reasoningLabel}
         settingsNavigation={settingsNavigation} applicationSettings={applicationSettings}
@@ -1195,16 +1195,9 @@ const chat = StyleSheet.create({
   iconButton: { width: touchSize, height: touchSize, alignItems: "center", justifyContent: "center" },
   composerDivider: { height: 22, width: StyleSheet.hairlineWidth, marginBottom: (touchSize - 22) / 2 },
   composerControls: { flexDirection: "row", alignItems: "flex-end" },
-  composerStatus: { position: "absolute", left: transcriptGutter, right: transcriptGutter, bottom: -8,
-    flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 4 },
-  statusText: { fontSize: 11, lineHeight: 14, includeFontPadding: false, flexShrink: 0, fontVariant: ["tabular-nums"] },
-  statusModel: { flexShrink: 1, minWidth: 0 },
-  // With no spare safe area below the field, move its three points of bottom padding to the footer.
-  compactStatus: { bottom: 0 },
-  compactStatusText: { fontSize: 10, lineHeight: 11 },
-  compactComposer: { paddingBottom: 11 },
-  compactComposerRow: { minHeight: touchSize + 5, paddingBottom: 0 },
-  compactSpeechButton: { marginBottom: 1 },
+  headerStatus: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "center", columnGap: 8 },
+  contextUsage: { maxWidth: "100%", flexDirection: "row", flexWrap: "wrap", justifyContent: "center", columnGap: 4 },
+  statusText: { maxWidth: "100%", fontSize: 11, lineHeight: 14, includeFontPadding: false, fontVariant: ["tabular-nums"] },
   speechButton: { flexShrink: 0, marginBottom: 4, overflow: "hidden" },
   composerRow: {
     flex: 1,

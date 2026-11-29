@@ -64,9 +64,9 @@ function mount({ enabled = false, section = "topics", params = {}, profiles } = 
     "./ui/haptics": { haptic() {} },
     "./ui/motion": { useReduceMotion: () => true, motion: {} },
     "./ui/page-header": components("PageHeader"),
-    "./ui/text": { profileLabel: (value) => value.label, formatDateTime: String },
+    "./ui/text": { profileLabel: (value) => value.alias ?? value.label, formatDateTime: String },
     "./ui/theme": { ...components("Action", "Card", "CloseButton", "EmptyState", "Icon", "Notice", "SectionLabel"),
-      useTheme: () => ({ colors: {}, styles: {} }) },
+      useTheme: () => ({ colors: { accent: "#235", edge: "#eee" }, styles: {} }) },
     "./updates": { currentUpdate: {} },
     "./workspace-context": { useWorkspaceContext: () => context },
   };
@@ -82,7 +82,8 @@ function find(node, predicate) {
   if (!node?.props) return;
   if (predicate(node)) return node;
   return find([node.props.children, node.props.leading, node.props.trailing, node.props.title,
-    node.props.settingsNavigation, node.props.applicationSettings], predicate);
+    node.props.settingsNavigation, node.props.applicationSettings,
+    node.type === "Conversation" && node.props.renderHeader?.()], predicate);
 }
 
 test("关闭模式保留普通会话列表入口，设置中提供默认关闭的开关", async () => {
@@ -116,6 +117,49 @@ test("开启模式首页直接显示持续会话与 Profile 头像，底部无 T
   await new Promise(setImmediate);
   assert.equal(app.context.workspace.infiniteFlow, false);
   assert.equal(app.context.section, "topics");
+});
+
+test("普通会话标题和无限会话的档案别名下方都显示当前会话状态", () => {
+  for (const enabled of [false, true]) {
+    const app = mount({ enabled, params: enabled ? {} : { page: "conversation", topicId: "stream" } });
+    app.context.workspace.profiles[0].alias = "我的助手";
+    app.context.workspace.detail = { topic: { topic_id: "stream", title: "会话标题", profile_id: "daily" }, messages: [] };
+    const chat = find(app.render(), (node) => node.type === "Conversation");
+    const status = { type: "Status", props: {} };
+    const header = chat.props.renderHeader(status);
+    assert.equal(header.type, "PageHeader");
+    assert.equal(header.props.subtitle, status);
+    if (enabled) assert.ok(find(header.props.title, (node) => node.props.children === "我的助手"));
+    else assert.equal(header.props.title, "会话标题");
+  }
+});
+
+test("多档案滑动指示位于头像下方，圆点减半并跟随选中档案", () => {
+  const app = mount({ enabled: true });
+  const header = () => find(app.render(), (node) => node.type === "PageHeader");
+  const style = (node) => Object.assign({}, ...[node.props.style].flat(Infinity));
+  const dotRow = (tree) => find(tree, (node) => Array.isArray(node.props.children) &&
+    node.props.children.length === 2 && node.props.children.every((child) => child?.type === "View" && style(child).width === 2.5));
+  for (const [profileId, expectedColors] of [["daily", ["#235", "#eee"]], ["research", ["#eee", "#235"]]]) {
+    app.context.profileId = profileId;
+    app.context.workspace.streamTopic = app.context.workspace.streamTopics[profileId];
+    const { leading, title } = header().props;
+    const row = dotRow(leading);
+    assert.ok(row);
+    assert.ok(find(leading.props.children[0], (node) => node.type === "ProfileAvatar"));
+    assert.equal(leading.props.children[1], row);
+    assert.equal(style(row).gap, 2.5);
+    assert.deepEqual(row.props.children.map((node) => style(node).height), [2.5, 2.5]);
+    assert.deepEqual(row.props.children.map((node) => style(node).backgroundColor), expectedColors);
+    assert.equal(dotRow(title), undefined);
+  }
+  const profiles = Array.from({ length: 8 }, (_, i) => ({ profile_id: String(i), label: String(i) }));
+  const many = mount({ enabled: true, profiles });
+  const manyHeader = find(many.render(), (node) => node.type === "PageHeader");
+  const counter = find(manyHeader.props.leading, (node) => node.type === "Text" && [node.props.children].flat().join("") === "1 / 8");
+  assert.ok(counter, "超过七个档案时头像下显示当前页与总页数");
+  assert.equal(style(counter).fontSize, 6.5);
+  assert.equal(manyHeader.props.title.props.accessibilityValue.text, "1 / 8");
 });
 
 test("设置中心锁住 Profile 滑动时仍可关闭无限会话流并恢复列表", async () => {

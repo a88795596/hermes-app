@@ -60,3 +60,15 @@ test("左右操作宽度变化时标题保持页面居中，长标题单行且�
   assert.equal(label.props.numberOfLines, 1);
   assert.equal(flatten(label.props.style).textAlign, "center");
 });
+
+test("会话状态排在标题下一行，窗宽不足时由内容撑开顶栏", () => {
+  const subtitle = { type: "ConversationStatus", props: {} };
+  const render = mountHeader({ title: "研究会话", subtitle });
+  const group = find(render(), (node) => Array.isArray(node.props.children) && node.props.children.includes(subtitle));
+  const [title, status] = group.props.children;
+  assert.equal(title.props.accessibilityLabel, "研究会话");
+  assert.equal(status, subtitle);
+  const style = flatten(group.props.style);
+  assert.notEqual(style.flexDirection, "row");
+  assert.notEqual(style.position, "absolute");
+});
