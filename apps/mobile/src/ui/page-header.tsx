@@ -9,23 +9,21 @@ export function PageHeader({ title, subtitle, leading, trailing }: {
   const [leadingWidth, setLeadingWidth] = useState(48);
   const [trailingWidth, setTrailingWidth] = useState(48);
   const sideWidth = Math.max(48, leadingWidth, trailingWidth);
-  return <View style={layout.header}>
+  const header = <View style={layout.header}>
     <View style={[layout.side, layout.leading]} onLayout={({ nativeEvent }) => setLeadingWidth(nativeEvent.layout.width)}>
       {leading}
     </View>
-    <View pointerEvents="box-none" style={subtitle ? [layout.titleWithSubtitle, {
-      marginStart: sideWidth - leadingWidth + 8, marginEnd: sideWidth - trailingWidth + 8,
-    }] : [layout.title, { left: sideWidth + 32, right: sideWidth + 32 }]}>
+    <View pointerEvents="box-none" style={[layout.title, { left: sideWidth + 32, right: sideWidth + 32 }]}>
       {typeof title === "string"
         ? <Text accessibilityRole="header" accessibilityLabel={title} numberOfLines={1} ellipsizeMode="tail"
           style={[styles.heading, layout.titleText]}>{title}</Text>
         : title}
-      {subtitle}
     </View>
     <View style={[layout.side, layout.trailing]} onLayout={({ nativeEvent }) => setTrailingWidth(nativeEvent.layout.width)}>
       {trailing}
     </View>
   </View>;
+  return subtitle ? <View style={layout.withSubtitle}>{header}{subtitle}</View> : header;
 }
 
 const layout = StyleSheet.create({
@@ -35,6 +33,6 @@ const layout = StyleSheet.create({
   leading: { alignItems: "flex-start" },
   trailing: { alignItems: "flex-end" },
   title: { position: "absolute", top: 4, bottom: 4, minWidth: 0, justifyContent: "center" },
-  titleWithSubtitle: { flex: 1, minWidth: 0, justifyContent: "center", gap: 2 },
+  withSubtitle: { width: "100%", maxWidth: 680, alignSelf: "center", paddingBottom: 4 },
   titleText: { fontSize: 18, lineHeight: 24, fontWeight: "700", textAlign: "center" },
 });

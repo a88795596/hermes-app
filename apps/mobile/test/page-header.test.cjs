@@ -61,14 +61,28 @@ test("左右操作宽度变化时标题保持页面居中，长标题单行且�
   assert.equal(flatten(label.props.style).textAlign, "center");
 });
 
-test("会话状态排在标题下一行，窗宽不足时由内容撑开顶栏", () => {
+test("会话状态独占标题下方整行，较宽的两侧操作只挤占标题行", () => {
   const subtitle = { type: "ConversationStatus", props: {} };
-  const render = mountHeader({ title: "研究会话", subtitle });
-  const group = find(render(), (node) => Array.isArray(node.props.children) && node.props.children.includes(subtitle));
-  const [title, status] = group.props.children;
-  assert.equal(title.props.accessibilityLabel, "研究会话");
-  assert.equal(status, subtitle);
-  const style = flatten(group.props.style);
+  const leading = { type: "Control", props: { name: "返回" } };
+  const trailing = { type: "Control", props: { name: "模型设置" } };
+  const render = mountHeader({ title: "研究会话", subtitle, leading, trailing });
+  const side = (node, child) => find(node, (item) => item.props.children === child && item.props.onLayout);
+  side(render(), trailing).props.onLayout({ nativeEvent: { layout: { width: 112 } } });
+
+  const header = render();
+  const [titleRow, statusRow] = header.props.children;
+  const style = flatten(header.props.style);
+  assert.equal(style.width, "100%");
   assert.notEqual(style.flexDirection, "row");
-  assert.notEqual(style.position, "absolute");
+  assert.equal(style.paddingHorizontal ?? 0, 0);
+  assert.equal(statusRow, subtitle);
+  assert.equal(flatten(titleRow.props.style).flexDirection, "row");
+  for (const control of [leading, trailing]) {
+    assert.ok(side(titleRow, control), "两侧操作仍在标题行");
+  }
+  const titleArea = find(titleRow, (item) => item.props.children?.props?.accessibilityLabel === "研究会话");
+  const { left, right } = flatten(titleArea.props.style);
+  assert.equal(left, 112 + 32);
+  assert.equal(right, left);
+  assert.equal(titleArea.props.pointerEvents, "box-none", "标题容器允许触摸透传");
 });

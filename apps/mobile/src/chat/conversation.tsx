@@ -54,6 +54,23 @@ const touchSize = Platform.OS === "android" ? 48 : 44;
 const compactTokens = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 const profileReasoningLabel = "跟随配置档案";
 
+function ContextRing({ percent }: { percent?: number }) {
+  const { colors } = useTheme();
+  // The fixed half masks the rotating fill up to 50%, then keeps the right half filled.
+  const pastHalf = percent !== undefined && percent > 50;
+  return <View style={[chat.ring, { backgroundColor: colors.edge }]}>
+    {percent !== undefined && <>
+      <View style={[StyleSheet.absoluteFill, { transform: [{ rotate: `${percent * 3.6}deg` }] }]}>
+        <View style={[chat.ringHalf, { left: 0, backgroundColor: colors.accent }]} />
+      </View>
+      <View style={[chat.ringHalf, pastHalf
+        ? { right: 0, backgroundColor: colors.accent }
+        : { left: 0, backgroundColor: colors.edge }]} />
+    </>}
+    <View style={[chat.ringCenter, { backgroundColor: colors.background }]} />
+  </View>;
+}
+
 function ConversationStatus({ status, reasoningLabel, battery, busyMark }: {
   status?: SessionStatus; reasoningLabel: string; battery?: boolean; busyMark?: string;
 }) {
@@ -64,23 +81,27 @@ function ConversationStatus({ status, reasoningLabel, battery, busyMark }: {
   const estimate = usage?.estimated ? "约" : "";
   const percent = usage?.max ? usage.used / usage.max * 100 : undefined;
   const percentLabel = percent === undefined ? undefined : percent > 0 && percent < 1 ? "<1%" : `${Math.round(percent)}%`;
-  const context = !usage ? "上下文 —" : `上下文 ${estimate}${percentLabel ?? compactTokens.format(usage.used) + " tokens"}`;
+  const context = usage ? `${estimate}${percentLabel ?? compactTokens.format(usage.used) + " tokens"}` : "—";
   const counts = usage && `${usage.used}${usage.max ? " / " + usage.max : ""} tokens`;
   const labelStyle = [chat.statusText, { color: colors.muted }];
   return (
-    <View pointerEvents="none" accessible accessibilityLabel={`模型 ${status?.model ?? "未知"}，思考强度 ${reasoningLabel}，${context}${counts ? "，" + counts : ""}`}
-      style={chat.headerStatus}>
-      <Text numberOfLines={1} ellipsizeMode="middle" style={labelStyle}>{status?.model ?? "模型 —"}</Text>
-      <Text numberOfLines={1} style={labelStyle}>{`思考强度 ${visibleReasoning}`}</Text>
-      <View style={chat.contextUsage}>
-        <Text numberOfLines={1} style={labelStyle}>{context}</Text>
-        {usage?.max !== undefined && <Text numberOfLines={1} style={labelStyle}>
-          {`${compactTokens.format(usage.used)}/${compactTokens.format(usage.max)}`}
-        </Text>}
+    <ScrollView horizontal showsHorizontalScrollIndicator={false} bounces={false}
+      style={chat.statusScroll} contentContainerStyle={chat.headerStatus}>
+      <View accessible accessibilityLabel={`模型 ${status?.model ?? "未知"}，思考 ${reasoningLabel}，上下文 ${context}${counts ? "，" + counts : ""}`}
+        style={chat.statusItems}>
+        <Text numberOfLines={1} style={labelStyle}>{status?.model ?? "模型 —"}</Text>
+        <Text numberOfLines={1} style={labelStyle}>{`思考 ${visibleReasoning}`}</Text>
+        <View style={chat.contextUsage}>
+          <ContextRing percent={percent} />
+          <Text numberOfLines={1} style={labelStyle}>{context}</Text>
+          {usage?.max !== undefined && <Text numberOfLines={1} style={labelStyle}>
+            {`${compactTokens.format(usage.used)}/${compactTokens.format(usage.max)}`}
+          </Text>}
+        </View>
       </View>
-      {busyMark && <Text style={labelStyle}>{busyMark}</Text>}
-      {Platform.OS === "web" && battery && <BatteryLabel />}
-    </View>
+      {busyMark && <Text accessibilityLabel="正在处理" numberOfLines={1} style={labelStyle}>{busyMark}</Text>}
+      {Platform.OS === "web" && battery && <BatteryLabel style={chat.statusText} />}
+    </ScrollView>
   );
 }
 
@@ -1259,9 +1280,14 @@ const chat = StyleSheet.create({
   iconButton: { width: touchSize, height: touchSize, alignItems: "center", justifyContent: "center" },
   composerDivider: { height: 22, width: StyleSheet.hairlineWidth, marginBottom: (touchSize - 22) / 2 },
   composerControls: { flexDirection: "row", alignItems: "flex-end" },
-  headerStatus: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "center", columnGap: 8 },
-  contextUsage: { maxWidth: "100%", flexDirection: "row", flexWrap: "wrap", justifyContent: "center", columnGap: 4 },
-  statusText: { maxWidth: "100%", fontSize: 11, lineHeight: 14, includeFontPadding: false, fontVariant: ["tabular-nums"] },
+  statusScroll: { flexGrow: 0 },
+  headerStatus: { flexGrow: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, paddingHorizontal: 8 },
+  statusItems: { flexDirection: "row", alignItems: "center", gap: 6 },
+  contextUsage: { flexDirection: "row", alignItems: "center", gap: 3 },
+  statusText: { fontSize: 10, lineHeight: 13, includeFontPadding: false, fontVariant: ["tabular-nums"] },
+  ring: { width: 12, height: 12, borderRadius: 6, overflow: "hidden", alignItems: "center", justifyContent: "center" },
+  ringHalf: { position: "absolute", top: 0, bottom: 0, width: "50%" },
+  ringCenter: { width: 8, height: 8, borderRadius: 4 },
   speechButton: { flexShrink: 0, marginBottom: 4, overflow: "hidden" },
   composerRow: {
     flex: 1,

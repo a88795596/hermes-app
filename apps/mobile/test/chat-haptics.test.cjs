@@ -167,27 +167,35 @@ test("模型设置绑定当前会话的档案，两个选择器返回后仍在�
 });
 
 const headerStatus = (tree) => find(tree, (node) => node.type === "PageHeader").props.subtitle;
+const spokenStatus = (status) => find(status, (node) => node.props.accessibilityLabel?.startsWith("模型 ")).props.accessibilityLabel;
 
-test("会话顶栏显示模型、思考强度与上下文，长模型名可截断，缺少用量保留占位", () => {
+test("会话顶栏用百分比圆环展示已知容量，保留估算标记和读屏用量", () => {
   const model = "provider/very-long-model-name";
-  for (const [usage, expected] of [
-    [{ used: 32_000, max: 128_000 }, "上下文 25%"],
-    [{ used: 0, max: 128_000 }, "上下文 0%"],
-    [{ used: 32_000, max: 128_000, estimated: true }, "上下文 约25%"],
-    [{ used: 9250, estimated: true }, "上下文 约9.3K tokens"],
-    [undefined, "上下文 —"],
+  for (const [usage, percent, display, counts] of [
+    [{ used: 32_000, max: 128_000 }, 25, "25%", "32K/128K"],
+    [{ used: 0, max: 128_000 }, 0, "0%", "0/128K"],
+    [{ used: 100, max: 128_000 }, 0.078125, "<1%", "100/128K"],
+    [{ used: 128_000, max: 128_000 }, 100, "100%", "128K/128K"],
+    [{ used: 32_000, max: 128_000, estimated: true }, 25, "约25%", "32K/128K"],
+    [{ used: 9250, estimated: true }, undefined, "约9.3K tokens"],
+    [undefined, undefined, "—"],
   ]) {
-    const tree = conversation(async () => {}, "第一行\n第二行", {
+    const tree = conversation(async () => {}, "", {
       workspace: { sessionStatus: { topicId: "topic", status: { activity: "idle", model, context_usage: usage } } },
     }).render();
     const status = headerStatus(tree);
-    assert.ok(status.props.accessibilityLabel.includes(model), "读屏可读出完整模型和上下文");
-    for (const value of [model, "思考强度 跟随配置档案", expected]) {
+    const ring = find(status, (node) => node.type?.name === "ContextRing");
+    assert.equal(ring?.props.percent, percent, display);
+    for (const value of counts ? [display, counts] : [display]) {
       const label = find(status, (node) => node.type === "Text" && node.props.children === value);
       assert.equal(label?.props.numberOfLines, 1, value);
     }
-    if (usage) assert.ok(status.props.accessibilityLabel.includes(String(usage.used)));
-    if (usage?.max) assert.ok(find(status, (node) => node.props.children === (usage.used ? "32K/128K" : "0/128K")));
+    const spoken = spokenStatus(status);
+    assert.ok(spoken.includes(model));
+    assert.ok(spoken.includes("思考 跟随配置档案"));
+    assert.ok(spoken.includes("上下文 " + display), display);
+    if (usage) assert.ok(spoken.includes(String(usage.used)));
+    if (usage?.max) assert.ok(spoken.includes(String(usage.max)));
   }
   const previousScreen = conversation(async () => {}, "", { id: "previous",
     workspace: { sessionStatus: { topicId: "topic", status: { activity: "idle", model } } } }).render();
@@ -197,6 +205,33 @@ test("会话顶栏显示模型、思考强度与上下文，长模型名可截�
   assert.ok(find(body, (node) => node.props.accessibilityLabel === "消息"));
   assert.ok(findSend(body));
   assert.equal(find(body, (node) => node.props.accessibilityLabel?.startsWith("模型 ")), undefined);
+});
+
+test("窄屏顶栏可在同一行读完长模型名、思考、用量和设备状态", () => {
+  const model = "provider/very-long-model-name-with-an-extra-long-version";
+  const app = conversation(async () => {}, "", {
+    platform: "web", messages: [{ role: "user", status: "streaming", submission_id: "running" }],
+    workspace: {
+      displaySettings: { battery: true, indicator: "emoji" },
+      sessionStatus: { topicId: "topic", status: { activity: "running", model, context_usage: { used: 10, max: 100 } } },
+    },
+  });
+  app.dimensions.width = 320;
+  const status = headerStatus(app.render());
+  const scroll = find(status, (node) => node.type === "ScrollView" && node.props.horizontal);
+  assert.ok(scroll, "窄屏下可以横向读完所有信息");
+  assert.notEqual(status.props.pointerEvents, "none", "横向滚动需要接收触摸");
+  for (const value of [model, "思考 默认", "10%", "10/100", "⏳"]) {
+    const label = find(scroll, (node) => node.type === "Text" && node.props.children === value);
+    assert.equal(label?.props.numberOfLines, 1, value);
+    const style = Object.assign({}, ...[label.props.style].flat());
+    assert.equal(style.fontSize, 10, value);
+  }
+  const battery = find(scroll, (node) => node.type === "BatteryLabel");
+  assert.equal(battery.props.style.fontSize, 10);
+  const wraps = (styles) => [styles].flat().some((style) => style?.flexWrap === "wrap");
+  assert.equal(wraps(scroll.props.contentContainerStyle), false);
+  assert.equal(find(scroll, (node) => wraps(node.props.style)), undefined);
 });
 
 test("会话顶栏显示本会话实际思考强度，兼容旧服务和未确认的切换", () => {
@@ -212,19 +247,19 @@ test("会话顶栏显示本会话实际思考强度，兼容旧服务和未确�
       workspace: { reasoning_supported: supported, sessionStatus: { topicId: "topic",
         status: { activity: "idle", reasoning_effort: reported } } } }).render();
     const status = headerStatus(tree);
-    assert.ok(status.props.accessibilityLabel.includes("思考强度 " + label));
-    const text = find(status, (node) => node.props.children === "思考强度 " + label);
+    assert.ok(spokenStatus(status).includes("思考 " + label));
+    const text = find(status, (node) => node.props.children === "思考 " + label);
     assert.equal(text?.props.numberOfLines, 1, label);
   }
   const other = conversation(async () => {}, "", { id: "other", topic: { status: "ready", reasoning_effort: "low" },
     workspace: { sessionStatus: { topicId: "topic", status: { activity: "idle", reasoning_effort: "high" } } } }).render();
-  assert.ok(find(headerStatus(other), (node) => node.props.children === "思考强度 低"));
+  assert.ok(find(headerStatus(other), (node) => node.props.children === "思考 低"));
   const loading = conversation(async () => {}, "", { topic: undefined });
-  assert.ok(find(headerStatus(loading.render()), (node) => node.props.children === "思考强度 —"));
+  assert.ok(find(headerStatus(loading.render()), (node) => node.props.children === "思考 —"));
   loading.dimensions.width = 320;
   const draft = headerStatus(loading.render({ newProfileId: "default" }));
-  assert.ok(find(draft, (node) => node.props.children === "思考强度 默认"));
-  assert.ok(draft.props.accessibilityLabel.includes("思考强度 跟随配置档案"));
+  assert.ok(find(draft, (node) => node.props.children === "思考 默认"));
+  assert.ok(spokenStatus(draft).includes("思考 跟随配置档案"));
 });
 
 test("顶栏保留运行指示，已保存的电量偏好只在网页版显示", () => {

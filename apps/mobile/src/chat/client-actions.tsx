@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ScrollView, Text } from "react-native";
+import { ScrollView, Text, type TextProps } from "react-native";
 import type { AttachmentUpload, Message, Topic } from "@hermes-mobile/protocol";
 import { Action, Field, useTheme } from "../ui/theme";
 import { ComposerSheet, PickerRow } from "./composer-menu";
@@ -17,14 +17,14 @@ function requireBrowserCommand(name: string) {
   return browserDevice;
 }
 
-export function BatteryLabel() {
+export function BatteryLabel({ style }: Pick<TextProps, "style"> = {}) {
   const [level, setLevel] = useState(-1);
   useEffect(() => browserDevice?.observeBattery(setLevel), []);
   const { colors, styles } = useTheme();
   if (level < 0 || !Number.isFinite(level)) return null;
   const label = Math.round(level * 100) + "%";
   return <Text accessibilityLabel={"电量 " + label} numberOfLines={1}
-    style={[styles.caption, { color: level <= 0.2 ? colors.error : colors.success }]}>{label}</Text>;
+    style={[styles.caption, style, { color: level <= 0.2 ? colors.error : colors.success }]}>{label}</Text>;
 }
 
 export async function copyResponse(messages: Message[], args: string) {
