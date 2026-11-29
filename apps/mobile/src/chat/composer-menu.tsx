@@ -187,7 +187,7 @@ export function ReasoningMenu({ effort, status, unavailable, embedded, onClose, 
 
   return (
     <ComposerSheet title="思考强度" subtitle="仅影响当前话题的后续回复" busy={busy} embedded={embedded}
-      closeLabel={embedded ? "返回会话设置" : undefined} onClose={onClose}>
+      closeLabel={embedded ? "返回模型设置" : undefined} onClose={onClose}>
       {unavailable && <Text style={styles.muted}>{unavailable}</Text>}
       {waiting && <Text style={styles.muted}>Hermes 正在处理上一次切换。</Text>}
       {status === "unknown" && !error && <Notice>上一次切换尚未确认，请重新选择档位。</Notice>}

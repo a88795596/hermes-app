@@ -185,7 +185,7 @@ Hermes 投递文件和消息时，`hermes_mobile:<session-id>` 会发送到指�
 
 在话题中发送 `/model`，先选择服务商，再选择模型。菜单会显示当前 Hermes 配置档案下可用的服务商，并标记当前选项。也可输入 `/model 模型名称 --provider 服务商`。等本轮回复完成后即可切换模型。选择「设为默认模型」时，连接器另通过当前配置档案的 Hermes 控制台保存默认值。
 
-在输入框上方点「思考强度」，可为当前话题选择档位，或恢复使用 Hermes 配置档案的默认设置。切换需要会话空闲，并且移动端、BFF 和连接器均已更新。HTTP Runs 使用支持 `model_options.reasoning_effort` 的 Hermes API；Canonical Gateway 使用支持 `reasoning` 操作的 `session.mutate`。各模型实际采用的档位由 Hermes 和服务商决定。
+打开聊天右上角的「设置中心」→「模型设置」，可切换当前会话的模型和思考强度，也可设置该档案的默认模型、辅助模型和服务商 API 密钥。独立的「设置」页也提供「模型设置」，可选择要配置的档案。调整当前会话的思考强度需要会话空闲，并且移动端、BFF 和连接器均已更新。HTTP Runs 使用支持 `model_options.reasoning_effort` 的 Hermes API；Canonical Gateway 使用支持 `reasoning` 操作的 `session.mutate`。各模型实际采用的档位由 Hermes 和服务商决定。
 
 当智能体调用 `clarify` 时，点击选项即可回答当前的问题。澄清卡片也支持多选、输入自定义答案和跳过问题。
 
@@ -215,4 +215,4 @@ pnpm dev:connector
 
 继续使用连接器已有的环境变量。如果已启用网关的 Webapp，可将 `HERMES_DASHBOARD_URL` 设为该 Webapp 的回环地址，并沿用现有会话令牌。如果 BFF 使用反向代理，管理请求的响应超时时间至少设为 60 秒。
 
-重启更新后的 BFF 和连接器，在已配对的应用中打开「设置」的「管理」。选择 `HERMES_PROFILES` 中的配置档案，即可查看其定时任务、模型、日志、技能和 MCP 服务器。变更由 Hermes 保存。定时任务依赖 Hermes 调度器，投递到 `hermes_mobile` 依赖现有收件箱插件。日志级别在相应的 Hermes 进程重启后生效。需要 OAuth 的 MCP 服务器须在 Hermes 控制台中登录。引用环境变量作为凭据的 MCP 服务器由对应配置档案的控制台进程执行连接测试。
+重启更新后的 BFF 和连接器，在已配对的应用中打开「设置」的「管理」。选择 `HERMES_PROFILES` 中的配置档案，即可查看其定时任务、日志、技能和 MCP 服务器。模型可在「设置」里的「模型设置」中配置。变更由 Hermes 保存。定时任务依赖 Hermes 调度器，投递到 `hermes_mobile` 依赖现有收件箱插件。日志级别在相应的 Hermes 进程重启后生效。需要 OAuth 的 MCP 服务器须在 Hermes 控制台中登录。引用环境变量作为凭据的 MCP 服务器由对应配置档案的控制台进程执行连接测试。

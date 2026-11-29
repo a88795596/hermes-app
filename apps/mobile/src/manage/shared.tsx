@@ -15,6 +15,7 @@ export const ManagementContext = createContext<{
   label: string;
   onBack: () => void;
   onTabVisibilityChange?: (visible: boolean) => void;
+  onRequestBackChange?: (handler: (() => void) | undefined) => void;
 }>({ label: "", onBack: () => {} });
 
 export const useManagementContext = () => useContext(ManagementContext);

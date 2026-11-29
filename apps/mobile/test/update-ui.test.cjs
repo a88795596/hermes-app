@@ -16,7 +16,7 @@ new Function("exports", compile("../src/ui/text.ts"))(textExports);
 const flush = () => new Promise(setImmediate);
 const ManagementScreen = Symbol("ManagementScreen");
 
-function mountWorkspace({ update, message, downloaded = false, reloadError, params = {}, router = {}, stack, context = {},
+function mountWorkspace({ update, message, downloaded = false, reloadError, params = {}, router = {}, stack, context = {}, androidBack,
   runningUpdate = { id: "running-version", builtAt: 1794700800000, message: "修复当前版本的问题" } } = {}) {
   const alerts = [], choices = [], reloadChoices = [], statuses = [], feedback = [];
   const values = [], focusEffects = [];
@@ -46,7 +46,8 @@ function mountWorkspace({ update, message, downloaded = false, reloadError, para
       };
       case "react-native": return {
         Keyboard: { dismiss() {} },
-        Platform: { OS: "ios", select: (options) => options.ios }, StyleSheet: { create: (styles) => styles, hairlineWidth: 1 },
+        Platform: { OS: androidBack ? "android" : "ios", select: (options) => androidBack ? options.android : options.ios },
+        BackHandler: { addEventListener: androidBack }, StyleSheet: { create: (styles) => styles, hairlineWidth: 1 },
         Pressable: "Pressable", Text: "Text", View: "View", ScrollView: "ScrollView", RefreshControl: "RefreshControl",
       };
       case "expo-router": return {
@@ -295,12 +296,41 @@ test("管理分类返回到已有管理菜单，直接进入分类时补上菜�
   const actions = [];
   const router = { back: () => actions.push("back"), replace: (href) => actions.push(href) };
   for (const previous of [{ name: "[page]", params: { page: "manage" } }, { name: "index" }]) {
-    const params = { page: "models" };
+    const params = { page: "logs" };
     const stack = { index: 1, routes: [previous, { name: "[page]", params }] };
     const { screen } = mountWorkspace({ params, router, stack });
     findNode(screen, (node) => node.type === ManagementScreen).props.onBack();
   }
   assert.deepEqual(actions, ["back", { pathname: "/[page]", params: { page: "manage" } }]);
+});
+
+test("模型设置返回设置页，直接打开或尚无档案时也能返回", () => {
+  for (const withHistory of [true, false]) {
+    for (const profiles of [[{ profile_id: "daily", label: "日常" }], []]) {
+      const actions = [];
+      const router = { canDismiss: () => withHistory, dismissAll: () => actions.push("dismiss"), replace: (route) => actions.push(route) };
+      const app = mountWorkspace({ params: { page: "models" }, router, context: { section: "topics", workspace: { profiles } } });
+      const hub = findNode(app.screen, (node) => node.type === ManagementScreen);
+      if (profiles.length) hub.props.onBack();
+      else findNode(app.screen, (node) => node.type === "PageHeader").props.leading.props.onPress();
+      assert.equal(app.state.section, "settings");
+      assert.deepEqual(actions, [withHistory ? "dismiss" : "/"]);
+    }
+  }
+});
+
+test("Android 系统返回优先交给模型编辑器，退出编辑器后返回设置", () => {
+  const actions = [];
+  let hardwareBack;
+  const app = mountWorkspace({ params: { page: "models" }, router: { replace: (route) => actions.push(route) },
+    androidBack: (_, handler) => { hardwareBack = handler; return { remove() {} }; } });
+  app.focusEffects.forEach((effect) => effect());
+  const hub = findNode(app.screen, (node) => node.type === ManagementScreen);
+  hub.props.onRequestBackChange(() => actions.push("editor"));
+  assert.equal(hardwareBack(), true);
+  hub.props.onRequestBackChange(undefined);
+  assert.equal(hardwareBack(), true);
+  assert.deepEqual(actions, ["editor", "/"]);
 });
 
 test("首页头像打开配置档案选择，取消保留原选择，切换后列表和新会话使用所选档案", () => {

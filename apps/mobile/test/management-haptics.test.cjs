@@ -36,6 +36,9 @@ function mount() {
       };
       if (name === "react-native-reanimated") return { default: {} };
       if (name === "react-native-safe-area-context") return { useSafeAreaInsets: () => ({ top: 24, bottom: 0 }) };
+      if (name === "@hermes-mobile/protocol") return {};
+      if (name === "../ui/text") return { profileLabel: (profile) => profile.label };
+      if (["./cron", "./models", "./logs", "./skills", "./mcp"].includes(name)) return {};
       if (name === "../sync/api") return { ApiError };
       if (name === "../ui/haptics") return { haptic: (kind) => feedback.push(kind) };
       if (name === "../ui/motion") return { motion: {}, useReduceMotion: () => true };
@@ -63,6 +66,17 @@ function find(node, predicate) {
   return find([node.props.leading, node.props.children, node.props.trailing], predicate);
 }
 const flush = () => new Promise(setImmediate);
+
+test("管理菜单保留其他分类且不再重复列出模型入口", () => {
+  const profile = { profile_id: "daily", label: "日常助手" };
+  const opened = [];
+  const menu = mount().render("index", "ManagementMenu", {
+    profiles: [profile], profile, onOpen: (page) => opened.push(page),
+  });
+  assert.equal(find(menu, (node) => node.props.icon === "model"), undefined);
+  find(menu, (node) => node.props.title === "定时任务").props.onPress();
+  assert.deepEqual(opened, ["cron"]);
+});
 
 test("管理列表与开关提供轻触和选择反馈，禁用控件保持静默", () => {
   const screen = mount();

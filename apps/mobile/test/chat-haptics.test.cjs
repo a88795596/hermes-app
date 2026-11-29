@@ -146,6 +146,26 @@ function conversation(enqueue, draft = "测试消息", { messages = [], workspac
   }, speech, reduceMotion);
 }
 
+test("模型设置绑定当前会话的档案，两个选择器返回后仍在模型设置", () => {
+  const profiles = [{ profile_id: "daily", label: "日常" }, { profile_id: "work", label: "工作" }];
+  const chat = conversation(async () => {}, "", {
+    topic: { status: "ready", profile_id: "work" }, settingsOpen: true, modelSettingsOpen: true, settingsProfile: profiles[0],
+    workspace: { profiles, sessionStatus: { topicId: "topic", status: { activity: "idle", model: "active-model", reasoning_effort: "low" } } },
+  });
+  const drawer = () => find(chat.render(), (node) => node.type === "SettingsDrawer").props;
+  assert.equal(drawer().profile, profiles[1]);
+  assert.equal(drawer().model, "active-model");
+  assert.equal(drawer().reasoningLabel, "低");
+  for (const [open, component] of [["onModel", "ModelPicker"], ["onReasoning", "ReasoningMenu"]]) {
+    drawer()[open]();
+    assert.equal(drawer().children.type, component);
+    assert.equal(drawer().children.props.embedded, true);
+    drawer().onBackFromSelection();
+    assert.equal(drawer().modelsOpen, true);
+    assert.equal(drawer().children, undefined);
+  }
+});
+
 const headerStatus = (tree) => find(tree, (node) => node.type === "PageHeader").props.subtitle;
 
 test("会话顶栏显示模型、思考强度与上下文，长模型名可截断，缺少用量保留占位", () => {

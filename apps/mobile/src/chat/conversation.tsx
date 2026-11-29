@@ -4,7 +4,7 @@ import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Com
 import { ActivityIndicator, Image, Keyboard, KeyboardAvoidingView, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View, useWindowDimensions } from "react-native";
 import Animated from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { MAX_ATTACHMENTS, type Attachment, type AttachmentUpload, type Control, type Message, type MessageProcessStep, type SessionStatus, type Skill, type Topic } from "@hermes-mobile/protocol";
+import { MAX_ATTACHMENTS, type Attachment, type AttachmentUpload, type Control, type Message, type MessageProcessStep, type Profile, type SessionStatus, type Skill, type Topic } from "@hermes-mobile/protocol";
 import type { Session } from "../auth/session";
 import type { useWorkspace } from "../sync/use-workspace";
 import { haptic } from "../ui/haptics";
@@ -593,7 +593,7 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
 
 export function Conversation({
   id, topic, newProfileId, workspace, session, draft, onDraftChange, attachments, onAttachmentsChange,
-  settingsOpen, onCloseSettings, targetMessageId, settingsNavigation, applicationSettings, renderHeader, renderTranscript, paging = false, onSwitchBlockedChange, onOpenTopic, onExitChat,
+  settingsOpen, modelSettingsOpen, onBackToSettings, settingsProfile, onCloseSettings, targetMessageId, settingsNavigation, applicationSettings, renderHeader, renderTranscript, paging = false, onSwitchBlockedChange, onOpenTopic, onExitChat,
 }: {
   id: string;
   topic?: Topic;
@@ -604,6 +604,9 @@ export function Conversation({
   draft: string;
   attachments: AttachmentUpload[];
   settingsOpen: boolean;
+  modelSettingsOpen: boolean;
+  onBackToSettings: () => void;
+  settingsProfile?: Profile;
   onCloseSettings: () => void;
   settingsNavigation?: React.ReactNode;
   applicationSettings?: React.ReactNode;
@@ -944,6 +947,7 @@ export function Conversation({
   const modelSelection = modelPicker && <ModelPicker
     command={typeof modelPicker === "string" ? modelPicker : undefined}
     embedded={settingsOpen}
+    onBusyChange={setSettingsBusy}
     profileLabel={currentProfile ? profileLabel(currentProfile) : undefined}
     enabled={canControl && !topicBusy}
     unavailable={topicBusy ? "请等待当前回复结束，再切换模型。"
@@ -1139,7 +1143,10 @@ export function Conversation({
           </Animated.View>}
         </View>
       </View>
-      {settingsOpen ? <SettingsDrawer busy={settingsBusy} canWrite={canWrite} reasoningLabel={reasoningLabel}
+      {settingsOpen ? <SettingsDrawer busy={settingsBusy} modelsOpen={modelSettingsOpen} canWrite={canWrite}
+        profile={profileId ? currentProfile : settingsProfile} request={workspace.call} model={sessionStatus?.model}
+        reasoningLabel={reportedEffort ? reasoningLabels[reportedEffort] : reasoningLabel}
+        onBackToSettings={onBackToSettings} onBackFromSelection={() => { setModelPicker(false); setMenu(undefined); }}
         settingsNavigation={settingsNavigation} applicationSettings={applicationSettings}
         onModel={() => setModelPicker(true)} onReasoning={() => setMenu("reasoning")}
         onClose={() => { setModelPicker(false); setMenu(undefined); onCloseSettings(); }}>

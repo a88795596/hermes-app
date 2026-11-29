@@ -35,11 +35,12 @@ function resolveModelCommand(command: string, catalog: ModelCatalog): ModelSelec
 }
 
 export function ModelPicker({
-  enabled, unavailable, onClose, onRequest, onSelected, embedded, profileLabel, command,
+  enabled, unavailable, onClose, onRequest, onSelected, onBusyChange, embedded, profileLabel, command,
 }: {
   enabled: boolean;
   unavailable?: string;
   embedded?: boolean;
+  onBusyChange?: (busy: boolean) => void;
   profileLabel?: string;
   command?: string;
   onClose: () => void;
@@ -114,6 +115,12 @@ export function ModelPicker({
     }
   }
 
+  const switchingModel = !!embedded && busy && !!catalog;
+  useEffect(() => {
+    onBusyChange?.(switchingModel);
+    return () => onBusyChange?.(false);
+  }, [switchingModel, onBusyChange]);
+
   const load = useEffectEvent(() => void request());
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- On mount the request's busy and error resets already match initial state.
@@ -132,11 +139,11 @@ export function ModelPicker({
 
   return (
     <ComposerSheet
-      embedded={embedded}
+      embedded={embedded} busy={switchingModel}
       title={confirmation ? "确认切换模型" : scopeSelection ? "默认模型" : provider ? provider.name : "选择服务商"}
       subtitle={catalog?.model && !confirmation && !scopeSelection
         ? `当前模型 · ${catalog.model}${currentProvider ? `（${currentProvider.name}）` : ""}` : undefined}
-      closeLabel={embedded ? "返回会话设置" : undefined}
+      closeLabel={embedded ? "返回模型设置" : undefined}
       onClose={onClose}
       back={provider && !confirmation && (
         <Pressable accessibilityRole="button" accessibilityLabel={scopeSelection ? "返回模型列表" : "返回服务商列表"} accessibilityState={{ disabled: busy }}

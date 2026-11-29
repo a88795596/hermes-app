@@ -1,18 +1,28 @@
-import type { ReactNode } from "react";
+import { useCallback, useRef, type ReactNode } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from "react-native";
 import Animated from "react-native-reanimated";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { haptic } from "../ui/haptics";
+import type { Profile } from "@hermes-mobile/protocol";
+import { ManagementScreen } from "../manage";
+import { Group, ManagementHeader, ManagementLayout, Row } from "../manage/shared";
+import type { useWorkspace } from "../sync/use-workspace";
 import { motion, useReduceMotion } from "../ui/motion";
 import { OverlayModal } from "../ui/overlay";
 import { PageHeader } from "../ui/page-header";
-import { CloseButton, Icon, SectionLabel, useTheme } from "../ui/theme";
+import { CloseButton, EmptyState, SectionLabel, useTheme } from "../ui/theme";
 
-export function SettingsDrawer({ busy, canWrite, reasoningLabel, onClose, onModel, onReasoning, children, settingsNavigation, applicationSettings }: {
+export function SettingsDrawer({ busy, modelsOpen, profile, request, canWrite, model, reasoningLabel,
+  onClose, onBackToSettings, onBackFromSelection, onModel, onReasoning, children, settingsNavigation, applicationSettings }: {
   busy: boolean;
+  modelsOpen: boolean;
+  profile?: Profile;
+  request: ReturnType<typeof useWorkspace>["call"];
   canWrite: boolean;
+  model?: string;
   reasoningLabel: string;
   onClose: () => void;
+  onBackToSettings: () => void;
+  onBackFromSelection: () => void;
   onModel: () => void;
   onReasoning: () => void;
   children?: ReactNode;
@@ -22,15 +32,41 @@ export function SettingsDrawer({ busy, canWrite, reasoningLabel, onClose, onMode
   const { colors, styles } = useTheme();
   const reduced = useReduceMotion();
   const { width } = useWindowDimensions();
-  const drawerWidth = applicationSettings ? Math.min(680, width) : Math.min(400, width - 32);
-  const title = applicationSettings ? "设置中心" : "会话设置";
-  const closeLabel = `关闭${title}`;
-  const close = () => { if (!busy) onClose(); };
-  return <OverlayModal animationType="none" statusBarTranslucent onRequestClose={close}>
+  const drawerWidth = Math.min(680, width);
+  const modelPageBack = useRef<() => void>(undefined);
+  const registerBack = useCallback((handler?: () => void) => { modelPageBack.current = handler; }, []);
+  function back() {
+    if (busy) return;
+    if (children) onBackFromSelection();
+    else if (modelsOpen) (modelPageBack.current ?? onBackToSettings)();
+    else onClose();
+  }
+  const backLabel = children || modelsOpen ? "返回上一级" : "关闭设置中心";
+  const sessionSettings = <View style={drawer.sessionSection}>
+    <Text accessibilityRole="header" style={styles.sectionLabel}>当前会话</Text>
+    <View style={!canWrite && styles.faded}>
+      <Group>
+        <Row title="会话模型" icon="model" subtitle={model} disabled={!canWrite} onPress={onModel} />
+        <Row divided title="思考强度" icon="reasoning" value={reasoningLabel} disabled={!canWrite} onPress={onReasoning} />
+      </Group>
+    </View>
+  </View>;
+
+  let content = children;
+  if (!content && modelsOpen) {
+    content = profile
+      ? <ManagementScreen key={profile.profile_id} page="models" profile={profile} request={request}
+          onBack={onBackToSettings} onRequestBackChange={registerBack} sessionSettings={sessionSettings} />
+      : <ManagementLayout header={<ManagementHeader title="模型设置" onBack={onBackToSettings} backLabel="设置中心" />}>
+          {sessionSettings}
+          <EmptyState icon="model" title="暂无 Hermes 配置档案" />
+        </ManagementLayout>;
+  }
+  return <OverlayModal animationType="none" statusBarTranslucent onRequestClose={back}>
     <View style={drawer.overlay}>
       <Animated.View style={[StyleSheet.absoluteFill, !reduced && motion.fade]}>
-        <Pressable accessibilityRole="button" accessibilityLabel={closeLabel} accessibilityState={{ disabled: busy }}
-          disabled={busy} style={StyleSheet.absoluteFill} onPress={close} />
+        <Pressable accessibilityRole="button" accessibilityLabel={backLabel} accessibilityState={{ disabled: busy }}
+          disabled={busy} style={StyleSheet.absoluteFill} onPress={back} />
       </Animated.View>
       <Animated.View style={[drawer.panel, { width: drawerWidth, backgroundColor: colors.background }, !reduced && {
         ...motion.push,
@@ -38,25 +74,12 @@ export function SettingsDrawer({ busy, canWrite, reasoningLabel, onClose, onMode
       }]}>
         <SafeAreaView style={styles.frame} edges={["top", "bottom", "right"]}
           accessibilityViewIsModal importantForAccessibility="yes">
-          {children ?? <>
-            <PageHeader title={title} trailing={<CloseButton accessibilityLabel={closeLabel} disabled={busy} onPress={close} />} />
+          {content ?? <>
+            <PageHeader title="设置中心" trailing={<CloseButton accessibilityLabel="关闭设置中心" onPress={onClose} />} />
             <ScrollView contentContainerStyle={drawer.content}>
               {settingsNavigation}
-              {applicationSettings && <View style={drawer.section}><SectionLabel>当前会话</SectionLabel></View>}
-              {([
-                { title: "模型", icon: "model", onPress: onModel },
-                { title: "思考强度", icon: "reasoning", value: reasoningLabel, onPress: onReasoning },
-              ] as const).map((item) => <Pressable key={item.title} accessibilityRole="button"
-                accessibilityLabel={`${item.title}${"value" in item ? `：${item.value}` : ""}`}
-                accessibilityState={{ disabled: !canWrite }} disabled={!canWrite}
-                onPress={() => { haptic("light"); item.onPress(); }}
-                style={({ pressed }) => [drawer.row, { borderColor: colors.edge }, (pressed || !canWrite) && styles.faded]}>
-                <Icon name={item.icon} size={21} color={colors.accent} />
-                <Text style={[styles.text, drawer.label]}>{item.title}</Text>
-                {"value" in item && <Text numberOfLines={2} style={[styles.caption, drawer.value]}>{item.value}</Text>}
-                <Icon name="chevron" size={15} color={colors.accent} />
-              </Pressable>)}
-              {applicationSettings && <View style={drawer.section}><SectionLabel>应用</SectionLabel>{applicationSettings}</View>}
+              <SectionLabel>应用</SectionLabel>
+              {applicationSettings}
             </ScrollView>
           </>}
         </SafeAreaView>
@@ -68,10 +91,6 @@ export function SettingsDrawer({ busy, canWrite, reasoningLabel, onClose, onMode
 const drawer = StyleSheet.create({
   overlay: { flex: 1, alignItems: "flex-end" },
   panel: { flex: 1 },
-  content: { paddingHorizontal: 24, paddingBottom: 24 },
-  section: { marginTop: 24 },
-  row: { flexDirection: "row", alignItems: "center", minHeight: 64, paddingVertical: 12, gap: 12,
-    borderBottomWidth: StyleSheet.hairlineWidth },
-  label: { flex: 1 },
-  value: { maxWidth: "42%", flexShrink: 1, textAlign: "right" },
+  sessionSection: { gap: 12 },
+  content: { paddingHorizontal: 24, paddingBottom: 24, gap: 12 },
 });

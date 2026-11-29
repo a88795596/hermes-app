@@ -54,7 +54,7 @@ function mount({ enabled = false, section = "topics", params = {}, profiles } = 
     "./chat/topic-list": components("TopicList"),
     "./chat/assistant-stream-border": components("AssistantStreamBorder"),
     "./inbox/inbox": components("InboxList", "InboxDetail"),
-    "./manage": components("ManagementMenu", "ManagementScreen"),
+    "./manage": components("ManagementMenu", "ManagementScreen", "ManagementProfileSelector"),
     "./manage/shared": components("Group", "Row", "Toggle"),
     "./notifications": { pushAvailable: false },
     "./profiles/avatar": components("ProfileAvatar"),
@@ -97,6 +97,44 @@ test("关闭模式保留普通会话列表入口，设置中提供默认关闭�
   await toggle.props.onChange(true);
   await new Promise(setImmediate);
   assert.deepEqual(settings.events, [["mode", true], ["section", "topics"]]);
+});
+
+test("独立设置页通过模型设置进入当前档案的配置", () => {
+  const app = mount({ section: "settings" });
+  app.context.profileId = "research";
+  const settings = app.render();
+  assert.equal(find(settings, (node) => node.props.title === "思考强度"), undefined);
+  find(settings, (node) => node.props.title === "模型设置").props.onPress();
+  const [[action, route]] = app.events;
+  assert.equal(action, "push");
+  assert.equal(route.params.page, "models");
+
+  const detail = mount({ section: "settings", params: route.params });
+  detail.context.profileId = "research";
+  const models = () => find(detail.render(), (node) => node.type === "ManagementScreen").props;
+  assert.equal(models().page, "models");
+  assert.equal(models().profile.profile_id, "research");
+  assert.equal(models().profileSelector.type, "ManagementProfileSelector");
+  models().profileSelector.props.onProfile("daily");
+  assert.equal(models().profile.profile_id, "daily");
+});
+
+test("普通和持续会话从同一个模型设置行进入抽屉内页", () => {
+  for (const options of [{ enabled: true }, { params: { page: "conversation", topicId: "stream" } }]) {
+    const app = mount(options);
+    find(app.render(), (node) => node.props.accessibilityLabel === "设置中心").props.onPress();
+    const chat = () => find(app.render(), (node) => node.type === "Conversation");
+    const menu = chat().props.applicationSettings;
+    assert.equal(find(menu, (node) => node.props.title === "思考强度"), undefined);
+    assert.equal(chat().props.modelSettingsOpen, false);
+    find(menu, (node) => node.props.title === "模型设置").props.onPress();
+    assert.equal(chat().props.settingsOpen, true);
+    assert.equal(chat().props.modelSettingsOpen, true);
+    chat().props.onBackToSettings();
+    assert.equal(chat().props.modelSettingsOpen, false);
+    assert.equal(chat().props.settingsOpen, true);
+    assert.deepEqual(app.events, []);
+  }
 });
 
 test("开启模式首页直接显示持续会话与 Profile 头像，底部无 Tab 且无新建", async () => {

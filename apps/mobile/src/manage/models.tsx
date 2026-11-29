@@ -1,4 +1,4 @@
-import { useState, type ComponentProps } from "react";
+import { useEffect, useState, type ComponentProps, type ReactNode } from "react";
 import { Keyboard, KeyboardAvoidingView, Platform, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { haptic } from "../ui/haptics";
@@ -25,8 +25,11 @@ const taskIcons = new Map<string, IconName>([
   ["vision", "photo"], ["compression", "layers"], ["title_generation", "logs"], ["review", "shield"],
 ]);
 
-export function Models({ call }: { call: ManageCall }) {
+export function Models({ call, sessionSettings, profileSelector }: {
+  call: ManageCall; sessionSettings?: ReactNode; profileSelector?: ReactNode;
+}) {
   const { styles } = useTheme();
+  const { label } = useManagementContext();
   const assignments = useManagementData<{ main: Assignment; tasks: Assignment[] }>(call, "model.list");
   const [editing, edit] = useState<Assignment>();
   const [credentials, showCredentials] = useState(false);
@@ -38,27 +41,30 @@ export function Models({ call }: { call: ManageCall }) {
   }} />;
   if (credentials) return <ModelKeys call={call} onClose={() => showCredentials(false)} />;
 
-  return <ManagementLayout hideTabs header={<ManagementHeader title="模型" />}>
-    <ActionState message={message} />
-    <View style={styles.row}>
-      <Action icon="key" title="服务商 API 密钥" style={layout.keyListAction} onPress={() => showCredentials(true)} />
-      <Action icon="refresh" title="刷新" style={layout.refreshAction}
-        disabled={assignments.loading} onPress={() => void assignments.reload()} />
+  const data = assignments.data;
+  return <ManagementLayout hideTabs header={<ManagementHeader title="模型设置" backLabel="设置中心"
+    trailing={<Action compact icon="refresh" title="刷新" accessibilityLabel="刷新模型配置"
+      disabled={assignments.loading} onPress={() => void assignments.reload()} />} />}>
+    {sessionSettings}
+    <View style={layout.overviewSection}>
+      {profileSelector ?? <Text accessibilityRole="header" style={styles.sectionLabel}>{`配置档案 · ${label}`}</Text>}
+      <ActionState message={message} />
+      <DataState {...assignments} />
+      <Group>
+        {data && <Row title="默认模型" subtitle={data.main.model || "选择服务商和模型"} icon="model" value={data.main.provider}
+          onPress={() => { setMessage(undefined); edit(data.main); }} />}
+        <Row divided={!!data} title="服务商 API 密钥" icon="key" onPress={() => showCredentials(true)} />
+      </Group>
     </View>
-    <DataState {...assignments} />
-    {assignments.data && <>
-      <Group><Row divided title="默认模型" subtitle={assignments.data.main.model || "选择服务商和模型"}
-        icon="model" value={assignments.data.main.provider}
-        onPress={() => { setMessage(undefined); edit(assignments.data?.main); }} /></Group>
-      <Text style={styles.caption}>默认模型适用于新建的 Hermes 会话。</Text>
+    {!!data?.tasks.length && <View style={layout.overviewSection}>
       <Text accessibilityRole="header" style={styles.sectionLabel}>辅助模型</Text>
       <Group>
-        {assignments.data.tasks.map((item) => item.task && <Row key={item.task} divided
+        {data.tasks.map((item, index) => item.task && <Row key={item.task} divided={index > 0}
           title={taskLabels.get(item.task) ?? item.task} subtitle={item.model || (item.provider === "auto" ? "自动选择" : "服务商默认模型")}
           icon={taskIcons.get(item.task) ?? "model"}
           value={item.provider === "auto" ? undefined : item.provider} onPress={() => { setMessage(undefined); edit(item); }} />)}
       </Group>
-    </>}
+    </View>}
   </ManagementLayout>;
 }
 
@@ -80,6 +86,11 @@ function ModelForm({ call, current, onClose, onSave }: { call: ManageCall; curre
   const editable = !action.busy && !confirm;
   const keyEditable = editable && (!auxiliary || !!baseUrl.trim());
   const title = current.task ? taskLabels.get(current.task) ?? current.task : "默认模型";
+  useModelBack(() => {
+    if (browse) setBrowse(false);
+    else if (confirm) setConfirm(undefined);
+    else onClose();
+  }, action.busy);
 
   function save(confirmed = false) {
     void action.run(async () => {
@@ -228,6 +239,13 @@ function ModelKeys({ call, onClose }: { call: ManageCall; onClose: () => void })
   const [value, setValue] = useState("");
   const shown = keys.data?.filter((row) => `${row.key} ${row.label}`.toLowerCase().includes(search.trim().toLowerCase()));
   const configured = keys.data?.find((row) => row.key === selected?.key)?.configured;
+  function goBack() {
+    if (selected) {
+      select(undefined);
+      setValue("");
+    } else onClose();
+  }
+  useModelBack(goBack, action.busy);
 
   function updateKey(key: string, replacement?: string) {
     void action.run(async () => {
@@ -243,7 +261,7 @@ function ModelKeys({ call, onClose }: { call: ManageCall; onClose: () => void })
 
   if (selected) return <ManagementLayout hideTabs header={<FormHeader title="API 密钥"
     saveLabel={action.busy ? "处理中…" : "保存"} disabled={!value.trim() || action.busy} cancelDisabled={action.busy}
-    onSave={() => updateKey(selected.key, value.trim())} onCancel={() => { select(undefined); setValue(""); }} />}>
+    onSave={() => updateKey(selected.key, value.trim())} onCancel={goBack} />}>
     <DataState {...keys} />
     <ActionState {...action} />
     <View style={layout.keyHeading}>
@@ -258,7 +276,7 @@ function ModelKeys({ call, onClose }: { call: ManageCall; onClose: () => void })
     </View>}
   </ManagementLayout>;
 
-  return <ManagementLayout hideTabs header={<ManagementHeader title="API 密钥" onBack={onClose} backLabel="模型配置" backDisabled={action.busy} />}>
+  return <ManagementLayout hideTabs header={<ManagementHeader title="API 密钥" onBack={goBack} backLabel="模型设置" backDisabled={action.busy} />}>
     <View style={layout.leading}>
       <Action primary icon="refresh" title="刷新密钥列表" disabled={action.busy || keys.loading} onPress={() => void keys.reload()} />
     </View>
@@ -274,9 +292,16 @@ function ModelKeys({ call, onClose }: { call: ManageCall; onClose: () => void })
   </ManagementLayout>;
 }
 
+function useModelBack(onBack: () => void, busy: boolean) {
+  const { onRequestBackChange } = useManagementContext();
+  useEffect(() => {
+    onRequestBackChange?.(() => { if (!busy) onBack(); });
+    return () => onRequestBackChange?.(undefined);
+  }, [onRequestBackChange, onBack, busy]);
+}
+
 const layout = StyleSheet.create({
-  keyListAction: { flexGrow: 2, flexBasis: 188 },
-  refreshAction: { flexGrow: 1, flexBasis: 86 },
+  overviewSection: { gap: 12 },
   profile: { flexDirection: "row", alignItems: "center", gap: 12, paddingBottom: 4 },
   profileIcon: { width: 40, height: 40, borderRadius: 12, alignItems: "center", justifyContent: "center" },
   section: { borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 16, gap: 16 },

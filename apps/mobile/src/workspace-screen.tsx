@@ -10,7 +10,7 @@ import { AssistantStreamBorder } from "./chat/assistant-stream-border";
 import { ComposerSheet, PickerRow } from "./chat/composer-menu";
 import { TopicList, type TopicListHandle, type TopicListRow } from "./chat/topic-list";
 import { InboxDetail, InboxList } from "./inbox/inbox";
-import { ManagementMenu, ManagementScreen, type ManagementPage } from "./manage";
+import { ManagementMenu, ManagementProfileSelector, ManagementScreen, type ManagementPage } from "./manage";
 import { Group, Row, Toggle } from "./manage/shared";
 import { enablePushNotifications, pushAvailable } from "./notifications";
 import { ProfileAvatar } from "./profiles/avatar";
@@ -78,7 +78,8 @@ function Workspace({ params }: { params: WorkspaceParams }) {
   const [updateStatus, setUpdateStatus] = useState<string>();
   const [profilesExpanded, setProfilesExpanded] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [chatSettingsOpen, setChatSettingsOpen] = useState(false);
+  const [chatSettingsPage, setChatSettingsPage] = useState<"center" | "models">();
+  const chatSettingsOpen = chatSettingsPage !== undefined;
   const [profileSwitchBlocked, setProfileSwitchBlocked] = useState(false);
   const [paging, setPaging] = useState(false);
   const [profileTarget, setProfileTarget] = useState<string>();
@@ -111,7 +112,7 @@ function Workspace({ params }: { params: WorkspaceParams }) {
   const managementPage = settingsPage === "manage" || settingsPage === "profiles" || settingsPage === "connection"
     || settingsPage === "archive" || settingsPage === "version" ? undefined : settingsPage;
   const pageTitle = settingsPage === "profiles" ? "配置档案" : archived ? "已归档会话"
-    : settingsPage === "connection" ? "连接" : settingsPage === "version" ? "版本信息"
+    : settingsPage === "connection" ? "连接" : settingsPage === "models" ? "模型设置" : settingsPage === "version" ? "版本信息"
       : settingsPage ? "管理" : sections[section].title;
   const rows: TopicListRow[] = topicListPage ? workspace.topics
     .filter((item) => Boolean(item.archived) === archived && (archived || !profile || item.profile_id === profile.profile_id))
@@ -143,7 +144,7 @@ function Workspace({ params }: { params: WorkspaceParams }) {
   const showPage = useCallback((next: Page) => {
     Keyboard.dismiss();
     setProfilesExpanded(false);
-    setChatSettingsOpen(false);
+    setChatSettingsPage(undefined);
     if (next === "topics" || next === "inbox" || next === "settings") {
       setSection(next);
       if (router.canDismiss()) router.dismissAll();
@@ -168,6 +169,15 @@ function Workspace({ params }: { params: WorkspaceParams }) {
     router.back();
   }, [router]);
 
+  const modelPageBack = useRef<() => void>(undefined);
+  const registerModelBack = useCallback((handler?: () => void) => { modelPageBack.current = handler; }, []);
+  const closeModelSettings = useCallback(() => {
+    Keyboard.dismiss();
+    setSection("settings");
+    if (router.canDismiss()) router.dismissAll();
+    else router.replace("/");
+  }, [router, setSection]);
+
   const closeManagement = useCallback(() => {
     Keyboard.dismiss();
     const stack = navigation.getState();
@@ -181,8 +191,12 @@ function Workspace({ params }: { params: WorkspaceParams }) {
   }, []));
 
   useFocusEffect(useCallback(() => {
-    if (Platform.OS !== "android" || params.page) return;
+    if (Platform.OS !== "android" || (params.page && params.page !== "models")) return;
     const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (params.page === "models") {
+        (modelPageBack.current ?? closeModelSettings)();
+        return true;
+      }
       if (page !== "topics") {
         showPage("topics");
         return true;
@@ -190,7 +204,7 @@ function Workspace({ params }: { params: WorkspaceParams }) {
       return false;
     });
     return () => subscription.remove();
-  }, [page, params.page, showPage]));
+  }, [closeModelSettings, page, params.page, showPage]));
 
   async function enablePush() {
     setPush("enabling");
@@ -294,6 +308,7 @@ function Workspace({ params }: { params: WorkspaceParams }) {
     <Toggle label="无限会话流" value={workspace.infiniteFlow} disabled={!workspace.ready || workspace.preferencesSaving}
       onChange={(enabled) => void changeInfiniteFlow(enabled)} />
     <Row divided title="配置档案" icon="settings" onPress={() => showPage("profiles")} />
+    <Row divided title="模型设置" icon="model" onPress={() => chat ? setChatSettingsPage("models") : showPage("models")} />
     <Row divided title="管理" icon="manage" onPress={() => showPage("manage")} />
     <Row divided title="连接" value={connection} icon="link" onPress={() => showPage("connection")} />
     <Row divided title="已归档会话" icon="archive" onPress={() => showPage("archive")} />
@@ -391,7 +406,7 @@ function Workspace({ params }: { params: WorkspaceParams }) {
             leading={infiniteHome ? profileAvatar : <BackLink title={archived ? "已归档会话" : "话题列表"} onPress={goBack} />}
             trailing={<Pressable accessibilityRole="button" accessibilityLabel="设置中心" accessibilityState={{ expanded: chatSettingsOpen, disabled: profileSwitchBlocked || paging }}
               disabled={profileSwitchBlocked || paging}
-              onPress={() => { haptic("light"); Keyboard.dismiss(); setChatSettingsOpen(true); }}
+              onPress={() => { haptic("light"); Keyboard.dismiss(); setChatSettingsPage("center"); }}
               style={({ pressed }) => [layout.backLink, pressed && styles.faded]}>
               <Icon name="settings" size={22} color={colors.accent} />
             </Pressable>} />}
@@ -399,6 +414,9 @@ function Workspace({ params }: { params: WorkspaceParams }) {
           topic={topic}
           newProfileId={newProfileId}
           settingsOpen={chatSettingsOpen}
+          modelSettingsOpen={chatSettingsPage === "models"}
+          onBackToSettings={() => setChatSettingsPage("center")}
+          settingsProfile={infiniteHome ? profile : undefined}
           settingsNavigation={settingsNavigation}
           applicationSettings={applicationSettings}
           paging={infiniteHome && paging}
@@ -431,7 +449,7 @@ function Workspace({ params }: { params: WorkspaceParams }) {
           </ProfilePager> : undefined}
           onSwitchBlockedChange={infiniteHome ? setProfileSwitchBlocked : undefined}
           onOpenTopic={openChatTopic} onExitChat={exitChat}
-          onCloseSettings={() => setChatSettingsOpen(false)}
+          onCloseSettings={() => setChatSettingsPage(undefined)}
           workspace={workspace}
           session={session}
           draft={drafts[id] ?? ""}
@@ -452,8 +470,10 @@ function Workspace({ params }: { params: WorkspaceParams }) {
   }
 
   const content = managementPage && profile ? (
-    <ManagementScreen key={`${profile.profile_id}:${managementPage}`} page={managementPage} profile={profile} request={workspace.call} onBack={closeManagement}
-      onTabVisibilityChange={setManagementTabsVisible} />
+    <ManagementScreen key={`${profile.profile_id}:${managementPage}`} page={managementPage} profile={profile} request={workspace.call}
+      onBack={managementPage === "models" ? closeModelSettings : closeManagement} onTabVisibilityChange={setManagementTabsVisible}
+      onRequestBackChange={managementPage === "models" ? registerModelBack : undefined}
+      profileSelector={managementPage === "models" && <ManagementProfileSelector profiles={workspace.profiles} profile={profile} onProfile={setProfileId} />} />
   ) : (
     <>
       {page === "topics" ? (
@@ -474,7 +494,8 @@ function Workspace({ params }: { params: WorkspaceParams }) {
           </Pressable>}
         />
       ) : <PageHeader title={workspace.infiniteFlow && page === "settings" ? "设置中心" : pageTitle}
-        leading={settingsPage ? <BackLink title={sections[rootSection].title} onPress={goBack} />
+        leading={settingsPage === "models" ? <BackLink title="设置中心" onPress={closeModelSettings} />
+          : settingsPage ? <BackLink title={sections[rootSection].title} onPress={goBack} />
           : workspace.infiniteFlow && page === "inbox" ? <BackLink title="聊天" onPress={() => showPage("topics")} /> : undefined}
         trailing={workspace.infiniteFlow && page === "settings" ? <CloseButton accessibilityLabel="返回聊天" onPress={() => showPage("topics")} /> : undefined} />}
       <ScrollView
@@ -541,7 +562,8 @@ function Workspace({ params }: { params: WorkspaceParams }) {
           </>
         )}
         {page === "profiles" && <ProfileSettings profiles={workspace.profiles} session={session} onSave={workspace.saveProfilePreferences} />}
-        {(page === "manage" || managementPage) && (
+        {page === "models" && !profile && <EmptyState icon="model" title="暂无 Hermes 配置档案" />}
+        {(page === "manage" || (managementPage && managementPage !== "models")) && (
           <ManagementMenu profiles={workspace.profiles} profile={profile} onProfile={setProfileId} onOpen={showPage} />
         )}
         {page === "connection" && (
