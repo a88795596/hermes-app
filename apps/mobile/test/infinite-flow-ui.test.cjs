@@ -55,6 +55,7 @@ function mount({ enabled = false, section = "topics", params = {}, profiles } = 
     "./chat/assistant-stream-border": components("AssistantStreamBorder"),
     "./inbox/inbox": components("InboxList", "InboxDetail", "InboxIcon", "MarkInboxReadAction"),
     "./manage": components("ManagementMenu", "ManagementScreen", "ManagementProfileSelector"),
+    "./manage/agent-version": components("AgentVersionSection"),
     "./manage/shared": components("Group", "Row", "Toggle"),
     "./notifications": { pushAvailable: false },
     "./profiles/avatar": components("ProfileAvatar"),

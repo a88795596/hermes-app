@@ -54,6 +54,7 @@ export function registerBridge(api: FastifyInstance, store: Store, refs: Set<str
     const reasoning = request.headers["x-hermes-mobile-reasoning"] === "1";
     const nativeCommands = request.headers["x-hermes-mobile-native-commands"] === "1";
     const attachments = request.headers["x-hermes-mobile-attachments"] === "1";
+    const agentUpdate = request.headers["x-hermes-mobile-agent-update"] === "1";
     const queries = new Map<string, {
       kind: TopicQuery["kind"];
       finish: (result?: TopicQueryResult) => void;
@@ -145,6 +146,9 @@ export function registerBridge(api: FastifyInstance, store: Store, refs: Set<str
     };
     const manage = (call: ManagementCall) => {
       if (!isCurrent()) throw new ApiError(503, "MANAGEMENT_UNAVAILABLE", "请连接 Hermes 连接器后再使用管理功能。");
+      if (call.operation.startsWith("agent.") && !agentUpdate) {
+        throw new ApiError(503, "AGENT_UPDATE_UNAVAILABLE", "请更新 Hermes 连接器后再使用主机版本管理。");
+      }
       if (management.size >= 16) throw new ApiError(429, "MANAGEMENT_BUSY", "Hermes 正在处理其他管理请求。");
       const request_id = randomUUID();
       const write = managementOperations[call.operation] === "write";

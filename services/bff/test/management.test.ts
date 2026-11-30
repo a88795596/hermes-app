@@ -30,9 +30,10 @@ async function setup() {
   const call = (url: string, payload: object = {}, token?: string) => app.inject({
     method: "POST", url, payload, headers: token ? { authorization: `Bearer ${token}` } : {},
   });
-  const connect = (management: boolean, nous = false) => app.injectWS("/internal/connector/v1/events", { headers: {
+  const connect = (management: boolean, nous = false, agentUpdates = false) => app.injectWS("/internal/connector/v1/events", { headers: {
     authorization: `Bearer ${connectorToken}`, ...(management && { "x-hermes-mobile-management": "1" }),
     ...(nous && { "x-hermes-mobile-nous-login": "1" }),
+    ...(agentUpdates && { "x-hermes-mobile-agent-update": "1" }),
   } });
   return { app, call, connect };
 }
@@ -45,6 +46,28 @@ test("管理操作要求设备已配对且配置档案在允许范围内", async
   assert.equal((await call(manage("outside", "cron.list"), {}, deviceToken)).statusCode, 404);
   assert.equal((await call(manage("default", "cron.list"), {}, deviceToken)).statusCode, 503);
   assert.equal((await call(manage("default", "gateway.restart"), {}, deviceToken)).statusCode, 404);
+});
+
+test("主机升级只转给声明支持的连接器，并沿用配对和档案授权", async t => {
+  const { app, call, connect } = await setup();
+  t.after(() => app.close());
+  const op = "agent.update.prepare";
+  const old = await connect(true);
+  t.after(() => old.terminate());
+  assert.equal((await call(manage("work", op))).statusCode, 401);
+  assert.equal((await call(manage("outside", op), {}, deviceToken)).statusCode, 404);
+  assert.equal((await call(manage("work", op), {}, deviceToken)).statusCode, 503);
+  old.terminate();
+  await new Promise(resolve => old.once("close", resolve));
+  const socket = await connect(true, false, true);
+  t.after(() => socket.terminate());
+  socket.once("message", raw => {
+    const frame = JSON.parse(String(raw));
+    assert.equal(frame.operation, op);
+    assert.equal(frame.profile_ref, "work");
+    socket.send(JSON.stringify({ type: "management_result", request_id: frame.request_id, ok: true, data: { message: "已是最新版本" } }));
+  });
+  assert.equal((await call(manage("work", op), {}, deviceToken)).json().data.message, "已是最新版本");
 });
 
 test("管理请求返回所选配置档案的实时结果", async (t) => {

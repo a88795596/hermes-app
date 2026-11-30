@@ -308,6 +308,18 @@ export function createDashboardManagement(origin: string, token: string): Dashbo
 
     async function perform(): Promise<unknown> {
       switch (operation) {
+        case 'agent.version':
+          fields(input, []);
+          return updates.version();
+        case 'agent.update.prepare':
+          fields(input, []);
+          return updates.prepare(profile_ref);
+        case 'agent.update.apply':
+          fields(input, ['confirm']);
+          return updates.apply(profile_ref, text(input.confirm, '升级确认码', 36));
+        case 'agent.update.status':
+          fields(input, ['action_id']);
+          return updates.status(input.action_id === undefined ? undefined : text(input.action_id, '升级编号', 32));
         case 'nous.start': {
           fields(input, []);
           for (const [id, login] of logins) if (login.expires <= Date.now()) logins.delete(id);
@@ -604,6 +616,7 @@ export function createDashboardManagement(origin: string, token: string): Dashbo
       return { ...base, ok: true, data };
     } catch (error) {
       if (error instanceof Refusal) return { ...base, ok: false, status: error.status, message: error.message };
+      if (error instanceof NativeCommandFailure) return { ...base, ok: false, status: error.status === 'unknown' ? 502 : 409, message: error.message };
       return { ...base, ok: false, status: signal.aborted ? 504 : 502,
         message: sentWrite ? 'Hermes 无法确认本次更改。请刷新查看当前状态后再重试。'
           : signal.aborted && operation === 'mcp.test' ? 'MCP 连接测试超时。请检查服务器或 Hermes 日志。'
@@ -612,9 +625,7 @@ export function createDashboardManagement(origin: string, token: string): Dashbo
       if (write) writing = false;
     }
   }
-  // Host upgrades are intentionally not ordinary profile management operations.
-  // Only the slash handler can arm and consume a session-bound confirmation.
-  const updateHost = createDashboardUpdate(async (method, path) => {
+  const updates = createDashboardUpdate(async (method, path) => {
     try {
       const response = await fetch(new URL('/api' + path, dashboardOrigin), { method, redirect: 'error',
         signal: AbortSignal.timeout(28_000), headers: { Accept: 'application/json', 'X-Hermes-Session-Token': token } });
@@ -632,5 +643,5 @@ export function createDashboardManagement(origin: string, token: string): Dashbo
       throw new NativeCommandFailure('无法读取 Hermes 控制台的主机升级信息。');
     }
   });
-  return Object.assign(run, { updateHost });
+  return Object.assign(run, { updateHost: updates.command });
 }

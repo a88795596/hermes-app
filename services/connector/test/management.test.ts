@@ -122,6 +122,84 @@ test('升级连接中断保留未知结果，按操作编号查询官方完成�
   assert.match(await update('status ' + expected), /1\.3.*待处理/u);
 });
 
+test('版本页读取主机版本，确认同一目标后只启动一次升级，并按编号核对结果', async t => {
+  const action = 'ab'.repeat(16);
+  let target = '2.2';
+  let method = 'git';
+  let available = true;
+  let receiptId = 'cd'.repeat(16);
+  const { run, requests } = await dashboard(t, (verb, path) => {
+    if (path === '/api/profiles/active') return { current: 'work' };
+    if (path === '/api/hermes/update/check' || path === '/api/hermes/update/check?force=true') {
+      return { current_version: '2.1', install_method: method, can_apply: method === 'git',
+        update_available: available, behind: available ? 1 : 0, source_version: target, rollback_to: target };
+    }
+    if (verb === 'POST' && path === '/api/hermes/update') return { ok: true, name: 'hermes-update', action_id: action };
+    if (path === '/api/actions/hermes-update/status?lines=1') return { name: 'hermes-update', running: false,
+      receipt: { action_id: receiptId, outcome: 'success', post_version: target, followups: [{ step: 'restart' }] } };
+    throw Error(path);
+  });
+  const version = await run(frame('agent.version', {}, 'secondary'));
+  assert.equal(version.ok, true);
+  assert.deepEqual(version.ok && version.data, { current_version: '2.1', install_method: 'git', owner_profile: 'work',
+    availability: 'available', target_version: '2.2', rollback: true });
+  assert.ok(requests.includes('GET /api/hermes/update/check'));
+  assert.ok(!requests.some(r => r.includes('force=true')));
+  async function prepare() {
+    const result = await run(frame('agent.update.prepare'));
+    assert.ok(result.ok);
+    const preview = result.data as { message: string; confirm: string };
+    assert.match(preview.message, /回退到.*所有档案/u);
+    assert.match(preview.confirm, /^[a-f0-9-]{36}$/u);
+    return preview.confirm;
+  }
+  const apply = (confirm: string, profile = 'work') => run(frame('agent.update.apply', { confirm }, profile));
+  assert.equal((await run(frame('agent.update.prepare', {}, 'secondary'))).ok, false);
+  const stale = await prepare();
+  target = '2.3';
+  assert.equal((await apply(stale)).ok, false);
+  const confirm = await prepare();
+  assert.equal((await apply(confirm, 'secondary')).ok, false);
+  assert.equal((await run(frame('agent.update.apply', { confirm, command: 'other' }))).ok, false);
+  assert.equal(requests.filter(r => r.startsWith('POST')).length, 0);
+  const started = await apply(confirm);
+  assert.deepEqual(started.ok && started.data, { action_id: action, already_running: false });
+  assert.equal((await apply(confirm)).ok, false);
+  assert.equal(requests.filter(r => r.startsWith('POST')).length, 1);
+  async function status() {
+    const result = await run(frame('agent.update.status', { action_id: action }));
+    assert.ok(result.ok);
+    return result.data as { state: string; message: string };
+  }
+  assert.equal((await status()).state, 'unknown');
+  receiptId = action;
+  assert.match((await status()).message, /2\.3.*待处理/u);
+  available = false;
+  const latest = await run(frame('agent.update.prepare'));
+  assert.ok(latest.ok);
+  assert.equal((latest.data as { confirm?: string }).confirm, undefined);
+  method = 'docker';
+  const external = await run(frame('agent.version'));
+  assert.equal(external.ok && (external.data as { availability: string }).availability, 'external');
+  assert.equal((await run(frame('agent.update.prepare'))).ok, false);
+  assert.equal(requests.filter(r => r.startsWith('POST')).length, 1);
+});
+
+test('版本页忽略其他主机任务的回执，旧控制台仍显示运行版本', async t => {
+  const { run } = await dashboard(t, (_method, path) => {
+    if (path === '/api/profiles/active') return { current: 'work' };
+    if (path === '/api/health') return { ok: true, version: '2.1', displayVersion: '2.1-dev.3' };
+    if (path === '/api/actions/hermes-update/status?lines=1') return {
+      name: 'hermes-update', running: false, receipt: { outcome: 'updates-available', action_id: null },
+    };
+    throw Error('此控制台未启用升级接口');
+  });
+  const state = await run(frame('agent.update.status'));
+  assert.equal(state.ok && (state.data as { state: string }).state, 'idle');
+  const info = await run(frame('agent.version'));
+  assert.deepEqual(info.ok && info.data, { current_version: '2.1-dev.3', availability: 'unknown' });
+});
+
 test('Nous 登录只返回设备确认所需字段，轮询与取消绑定同一档案', async (t) => {
   const id = 'a_test_device_login_123';
   const { run, requests } = await dashboard(t, (method, path) => {

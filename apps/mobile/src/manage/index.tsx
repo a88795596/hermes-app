@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, type ReactNode } from "react";
+import { useEffect, useMemo, type ReactNode } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import { managementTimeout, type ManagementOperation, type Profile } from "@hermes-mobile/protocol";
+import type { Profile } from "@hermes-mobile/protocol";
 import type { useWorkspace } from "../sync/use-workspace";
 import { profileLabel } from "../ui/text";
 import { EmptyState, useTheme, type IconName } from "../ui/theme";
@@ -10,7 +10,7 @@ import { Models } from "./models";
 import { Logs } from "./logs";
 import { Skills } from "./skills";
 import { Mcp } from "./mcp";
-import { Group, ManagementContext, Row, type ManageCall } from "./shared";
+import { Group, ManagementContext, Row, useManagementCall, type ManageCall } from "./shared";
 
 const pages = {
   cron: { title: "定时任务", summary: "执行计划与运行记录", icon: "schedule", Screen: ScheduledTasks },
@@ -58,11 +58,7 @@ export function ManagementScreen({ page, profile, request, onBack, onTabVisibili
   onRequestBackChange?: (handler: (() => void) | undefined) => void;
 }) {
   const Screen = page === "models" ? Models : pages[page].Screen;
-  const call = useCallback(<T,>(operation: ManagementOperation, input?: object, signal?: AbortSignal) =>
-    request<T>(`/profiles/${profile.profile_id}/manage/${operation}`, {
-      method: "POST", body: input ? { input } : {}, signal, timeoutMs: managementTimeout(operation) + 8_000,
-    }),
-  [profile.profile_id, request]);
+  const call = useManagementCall(request, profile.profile_id);
 
   const context = useMemo(() => ({ label: profileLabel(profile), onBack, onTabVisibilityChange, onRequestBackChange }),
     [profile, onBack, onTabVisibilityChange, onRequestBackChange]);

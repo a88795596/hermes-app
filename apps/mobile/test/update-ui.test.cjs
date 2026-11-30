@@ -92,6 +92,7 @@ function mountWorkspace({ update, message, downloaded = false, reloadError, para
       case "./manage/shared": return { Group: "Group", Row: "Row" };
       case "./notifications": return {};
       case "./manage": return { ManagementScreen };
+      case "./manage/agent-version": return { AgentVersionSection: "AgentVersionSection" };
       default: throw new Error(`Unexpected dependency: ${name}`);
     }
   });
@@ -168,6 +169,60 @@ function mountSettings(update, message, options = {}) {
   assert.ok(findNode(settings, (node) => node.type === "Text" && node.props.children === "running-version"), "版本详情中应显示正在运行的热更新版本");
   return { ...state, screen: settings, press: button.props.onPress };
 }
+
+test("Hermes Agent 版本和升级入口在版本详情中，无需聊天会话", () => {
+  const section = (screen) => findNode(screen, (node) => node.type === "AgentVersionSection");
+  assert.equal(section(mountWorkspace().screen), undefined);
+  const detail = mountSettings();
+  const agent = section(detail.screen);
+  assert.ok(agent);
+  assert.deepEqual(agent.props.profiles, detail.state.workspace.profiles);
+});
+
+test("升级按钮使用控制台所属档案，取消不会升级，确认后只提交准备好的确认码", async () => {
+  const version = { current_version: "2.1", target_version: "2.2", availability: "available", owner_profile: "default" };
+  const calls = [], slots = [];
+  let cursor = 0, task;
+  const jsx = (type, props) => ({ type, props });
+  const ui = { Action: "Action", Notice: "Notice", SectionLabel: "SectionLabel", useTheme: () => ({ colors: {}, styles: {} }) };
+  const modules = {
+    react: { useEffect() {}, useCallback: (fn) => fn, useRef(value) { return slots[cursor++] ??= { current: value }; },
+      useState(value) { const i = cursor++; if (!(i in slots)) slots[i] = value;
+        return [slots[i], (next) => { slots[i] = typeof next === "function" ? next(slots[i]) : next; }]; } },
+    "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
+    "react-native": { Text: "Text", View: "View", StyleSheet: { create: (value) => value } },
+    "../ui/theme": ui, "../ui/haptics": { haptic() {} },
+    "./shared": { useManagementCall: (_request, profileId) => async (op, input) => {
+      calls.push([profileId, op, input]);
+      return op === "agent.update.prepare" ? { version, confirm: "one-time-token", message: "升级影响所有档案" }
+        : { action_id: "ab".repeat(16), already_running: false };
+    }, useManagementData: () => ({ data: version, reload: async () => {} }),
+    useManagementAction: () => ({ busy: false, run: (fn) => { task = fn(); } }), ActionState: "ActionState" },
+  };
+  const exports = {};
+  new Function("exports", "require", compile("../src/manage/agent-version.tsx"))(exports, name => modules[name]);
+  const profiles = [{ profile_id: "secondary-id", label: "secondary" }, { profile_id: "owner-id", label: "default" }];
+  function render() {
+    cursor = 0;
+    return exports.AgentVersionSection({ profiles, request() {}, connected: true });
+  }
+  function press(title) {
+    const button = findNode(render(), node => node.type === "Action" && node.props.title === title);
+    assert.ok(button && !button.props.disabled, title);
+    button.props.onPress();
+    return task;
+  }
+  assert.ok(findNode(render(), node => node.type === "Text" && node.props.children === "2.1"));
+  await press("升级 Hermes Agent");
+  await press("取消");
+  assert.deepEqual(calls.map(row => row[1]), ["agent.update.prepare"]);
+  await press("升级 Hermes Agent");
+  await press("确认升级");
+  assert.deepEqual(calls, [
+    ["owner-id", "agent.update.prepare", undefined], ["owner-id", "agent.update.prepare", undefined],
+    ["owner-id", "agent.update.apply", { confirm: "one-time-token" }],
+  ]);
+});
 
 test("设置页的版本信息入口打开二级页，详情显示当前版本说明和原有信息", () => {
   const routes = [];

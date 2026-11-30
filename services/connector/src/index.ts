@@ -83,7 +83,7 @@ async function main(): Promise<void> {
       const peer = new WebSocket(url, {
         headers: { Authorization: `Bearer ${token}`, 'X-Hermes-Mobile-Topic-Query': '1', 'X-Hermes-Mobile-Reasoning': '1',
           'X-Hermes-Mobile-Attachments': '1', 'X-Hermes-Mobile-Native-Commands': '1',
-          ...(manage && { 'X-Hermes-Mobile-Management': '1', 'X-Hermes-Mobile-Nous-Login': '1' }) },
+          ...(manage && { 'X-Hermes-Mobile-Management': '1', 'X-Hermes-Mobile-Nous-Login': '1', 'X-Hermes-Mobile-Agent-Update': '1' }) },
         handshakeTimeout: 10_000, maxPayload: 1024 * 1024, perMessageDeflate: false,
       });
       socket = peer;

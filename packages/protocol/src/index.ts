@@ -358,7 +358,33 @@ export type ConnectorEvent =
 export type ConnectorFrame = CommandResult | ConnectorEvent | DeliveryFrame | TopicQueryResult | ManagementResult;
 export type BridgeFrame = Command | { type: "ack"; id: string } | TopicQuery | ManagementRequest;
 
+export interface AgentVersionInfo {
+  current_version: string;
+  availability: "available" | "current" | "held" | "external" | "unknown";
+  install_method?: string;
+  owner_profile?: string;
+  target_version?: string;
+  rollback?: true;
+}
+
+export interface AgentUpdatePreview {
+  version: AgentVersionInfo;
+  message: string;
+  confirm?: string;
+}
+
+export interface AgentUpdateStarted {
+  action_id: string;
+  already_running: boolean;
+}
+
+export interface AgentUpdateStatus {
+  state: "idle" | "running" | "success" | "partial" | "failed" | "unknown";
+  message: string;
+}
+
 export const managementOperations = {
+  "agent.version": "read", "agent.update.prepare": "read", "agent.update.apply": "write", "agent.update.status": "read",
   "nous.start": "write", "nous.poll": "read", "nous.cancel": "write",
   "cron.list": "read", "cron.runs": "read", "cron.create": "write", "cron.edit": "write",
   "cron.pause": "write", "cron.resume": "write", "cron.trigger": "write", "cron.remove": "write",

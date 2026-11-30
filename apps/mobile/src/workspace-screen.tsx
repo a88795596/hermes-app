@@ -11,6 +11,7 @@ import { ComposerSheet, PickerRow } from "./chat/composer-menu";
 import { TopicList, type TopicListHandle, type TopicListRow } from "./chat/topic-list";
 import { InboxDetail, InboxIcon, InboxList, MarkInboxReadAction } from "./inbox/inbox";
 import { ManagementMenu, ManagementProfileSelector, ManagementScreen, type ManagementPage } from "./manage";
+import { AgentVersionSection } from "./manage/agent-version";
 import { Group, Row, Toggle } from "./manage/shared";
 import { enablePushNotifications, pushAvailable } from "./notifications";
 import { ProfileAvatar } from "./profiles/avatar";
@@ -560,7 +561,7 @@ function Workspace({ params }: { params: WorkspaceParams }) {
         {page === "version" && (
           <>
             <View>
-              <SectionLabel>当前版本</SectionLabel>
+              <SectionLabel>应用版本</SectionLabel>
               <View style={[styles.listItem, layout.ruledRow, { borderColor: colors.edge }]}>
                 <Text style={styles.text}>热更新版本</Text>
                 <Text selectable style={[styles.caption, layout.updateValue, currentUpdate.builtAt !== undefined && layout.updateId]}>{currentUpdate.id}</Text>
@@ -587,6 +588,7 @@ function Workspace({ params }: { params: WorkspaceParams }) {
                 <Text style={[styles.text, layout.grow]}>{updateStatus ?? "检查更新"}</Text>
               </Pressable>
             )}
+            <AgentVersionSection profiles={workspace.profiles} request={workspace.call} connected={connected} />
           </>
         )}
         {page === "profiles" && <ProfileSettings profiles={workspace.profiles} session={session} onSave={workspace.saveProfilePreferences} />}

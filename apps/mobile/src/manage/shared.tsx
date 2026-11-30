@@ -2,14 +2,24 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import { ActivityIndicator, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Switch, Text, View, type TextInputProps } from "react-native";
 import Animated from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import type { ManagementOperation } from "@hermes-mobile/protocol";
+import { managementTimeout, type ManagementOperation } from "@hermes-mobile/protocol";
 import { ApiError } from "../sync/api";
+import type { useWorkspace } from "../sync/use-workspace";
 import { haptic } from "../ui/haptics";
 import { motion, useReduceMotion } from "../ui/motion";
 import { PageHeader } from "../ui/page-header";
 import { Action, CloseButton, Field, Icon, Notice, useTheme, type IconName } from "../ui/theme";
 
 export type ManageCall = <T>(operation: ManagementOperation, input?: object, signal?: AbortSignal) => Promise<T>;
+
+export function useManagementCall(request: ReturnType<typeof useWorkspace>["call"], profileId?: string): ManageCall {
+  return useCallback(<T,>(operation: ManagementOperation, input?: object, signal?: AbortSignal) => {
+    if (!profileId) return Promise.reject(new Error("暂无可用配置档案。"));
+    return request<T>(`/profiles/${profileId}/manage/${operation}`, {
+      method: "POST", body: input ? { input } : {}, signal, timeoutMs: managementTimeout(operation) + 8_000,
+    });
+  }, [profileId, request]);
+}
 
 export const ManagementContext = createContext<{
   label: string;
@@ -62,7 +72,7 @@ export function FormHeader({ title, onCancel, onSave, saveLabel = "保存", disa
   } trailing={<Action title={saveLabel} primary disabled={disabled} onPress={onSave} style={layout.back} />} />;
 }
 
-export function useManagementData<T>(call: ManageCall, operation: ManagementOperation, input?: object) {
+export function useManagementData<T>(call: ManageCall, operation: ManagementOperation, input?: object, enabled = true) {
   const [data, setData] = useState<T>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
@@ -84,9 +94,9 @@ export function useManagementData<T>(call: ManageCall, operation: ManagementOper
   }, [call, input, operation]);
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect -- Changing the remote resource clears its stale loading/error state before fetching.
-    void reload();
+    if (enabled) void reload();
     return () => pending.current?.abort();
-  }, [reload]);
+  }, [enabled, reload]);
   return { data, loading, error, reload };
 }
 
