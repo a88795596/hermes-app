@@ -181,7 +181,7 @@ test("Hermes Agent 版本和升级入口在版本详情中，无需聊天会话"
 
 test("升级按钮使用控制台所属档案，取消不会升级，确认后只提交准备好的确认码", async () => {
   const version = { current_version: "2.1", target_version: "2.2", availability: "available", owner_profile: "default" };
-  const calls = [], slots = [];
+  const calls = [], slots = [], refreshes = [];
   let cursor = 0, task;
   const jsx = (type, props) => ({ type, props });
   const ui = { Action: "Action", Notice: "Notice", SectionLabel: "SectionLabel", useTheme: () => ({ colors: {}, styles: {} }) };
@@ -196,7 +196,7 @@ test("升级按钮使用控制台所属档案，取消不会升级，确认后�
       calls.push([profileId, op, input]);
       return op === "agent.update.prepare" ? { version, confirm: "one-time-token", message: "升级影响所有档案" }
         : { action_id: "ab".repeat(16), already_running: false };
-    }, useManagementData: () => ({ data: version, reload: async () => {} }),
+    }, useManagementData: () => ({ data: version, reload: async (input) => { refreshes.push(input); } }),
     useManagementAction: () => ({ busy: false, run: (fn) => { task = fn(); } }), ActionState: "ActionState" },
   };
   const exports = {};
@@ -213,6 +213,16 @@ test("升级按钮使用控制台所属档案，取消不会升级，确认后�
     return task;
   }
   assert.ok(findNode(render(), node => node.type === "Text" && node.props.children === "2.1"));
+  await press("刷新");
+  version.refresh_supported = true;
+  await press("刷新");
+  assert.deepEqual(refreshes, [undefined, { refresh: true }]);
+  version.availability = "unknown";
+  version.last_known_available_version = "2.2.1";
+  assert.ok(findNode(render(), node => node.type === "Text" && node.props.children === "上次可用版本"));
+  assert.ok(findNode(render(), node => node.type === "Text" && node.props.children === "2.2.1"));
+  assert.equal(findNode(render(), node => node.type === "Text" && node.props.children === "可用版本"), undefined);
+  version.availability = "available";
   await press("升级 Hermes Agent");
   await press("取消");
   assert.deepEqual(calls.map(row => row[1]), ["agent.update.prepare"]);

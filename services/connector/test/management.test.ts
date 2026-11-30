@@ -142,7 +142,7 @@ test('版本页读取主机版本，确认同一目标后只启动一次升级�
   const version = await run(frame('agent.version', {}, 'secondary'));
   assert.equal(version.ok, true);
   assert.deepEqual(version.ok && version.data, { current_version: '2.1', install_method: 'git', owner_profile: 'work',
-    availability: 'available', target_version: '2.2', rollback: true });
+    availability: 'available', target_version: '2.2', rollback: true, refresh_supported: true });
   assert.ok(requests.includes('GET /api/hermes/update/check'));
   assert.ok(!requests.some(r => r.includes('force=true')));
   async function prepare() {
@@ -183,6 +183,43 @@ test('版本页读取主机版本，确认同一目标后只启动一次升级�
   assert.equal(external.ok && (external.data as { availability: string }).availability, 'external');
   assert.equal((await run(frame('agent.update.prepare'))).ok, false);
   assert.equal(requests.filter(r => r.startsWith('POST')).length, 1);
+});
+
+test('版本页从失败缓存恢复，合并并发查询，限流时保留上次的可用版本', async t => {
+  let installed = '2.1';
+  let target: string | undefined = '2.2';
+  let cached: string | undefined;
+  let forced = 0;
+  const failure = () => ({ install_method: 'git', current_version: installed, can_apply: true, behind: null, update_available: false });
+  const { run, requests } = await dashboard(t, (_verb, path) => {
+    if (path === '/api/profiles/active') return { current: 'work' };
+    if (path === '/api/hermes/update/check?force=true') { forced++; cached = target; }
+    else if (path !== '/api/hermes/update/check') throw Error(path);
+    return cached ? { ...failure(), behind: 1, update_available: true, source_version: cached } : failure();
+  });
+  async function read(input = {}) {
+    const result = await run(frame('agent.version', input));
+    assert.ok(result.ok);
+    return result.data as { availability: string; target_version?: string; last_known_available_version?: string };
+  }
+  const paired = await Promise.all([read(), read()]);
+  assert.ok(paired.every(v => v.target_version === '2.2'));
+  assert.equal(forced, 1);
+  target = '2.3';
+  assert.equal((await read({ refresh: true })).target_version, '2.3');
+  target = undefined;
+  const offline = await read({ refresh: true });
+  assert.equal(offline.availability, 'unknown');
+  assert.equal(offline.last_known_available_version, '2.3');
+  assert.equal(offline.target_version, undefined);
+  const attempts = forced;
+  assert.equal((await read()).last_known_available_version, '2.3');
+  assert.equal(forced, attempts);
+  assert.equal((await run(frame('agent.update.prepare'))).ok, false);
+  installed = '2.3';
+  assert.equal((await read()).last_known_available_version, undefined);
+  assert.equal((await run(frame('agent.version', { refresh: 'true' }))).ok, false);
+  assert.ok(requests.every(item => item.startsWith('GET ')));
 });
 
 test('版本页忽略其他主机任务的回执，旧控制台仍显示运行版本', async t => {

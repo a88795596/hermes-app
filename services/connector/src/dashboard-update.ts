@@ -24,6 +24,9 @@ function describe(version: AgentVersionInfo) {
 
 export function createDashboardUpdate(request: Request) {
   const pending = new Map<string, { token: string; target: string; expires: number }>();
+  let lastAvailable: AgentVersionInfo | undefined;
+  let refreshingVersion: Promise<AgentVersionInfo> | undefined;
+  let retryUnknownAfter = 0;
 
   async function inspect(force: boolean) {
     // Check and apply must use the same host-wide installation and channel.
@@ -43,12 +46,37 @@ export function createDashboardUpdate(request: Request) {
     };
     const target = JSON.stringify([info.current_version, info.source_version, info.channel, info.branch, info.behind,
       info.rollback_to, object(Array.isArray(info.commits) ? info.commits[0] : undefined)?.sha]);
+    if (version.availability !== 'unknown') {
+      lastAvailable = version.availability === 'available' && !version.rollback && version.target_version ? version : undefined;
+    } else if (lastAvailable?.current_version !== version.current_version || lastAvailable.owner_profile !== version.owner_profile) {
+      lastAvailable = undefined;
+    }
     return { version, target };
   }
 
-  async function version(): Promise<AgentVersionInfo> {
-    try { return (await inspect(false)).version; }
-    catch {
+  async function version(refresh = false): Promise<AgentVersionInfo> {
+    try {
+      let info = (await inspect(false)).version;
+      // Hermes caches failed source checks for an hour. Share a fresh check across profiles.
+      const retry = info.availability === 'unknown' && (refreshingVersion !== undefined || Date.now() >= retryUnknownAfter);
+      if (info.install_method === 'git' && info.availability !== 'external' && (refresh || retry)) {
+        refreshingVersion ??= inspect(true).then(result => result.version).finally(() => {
+          refreshingVersion = undefined;
+          retryUnknownAfter = Date.now() + 60_000;
+        });
+        try { info = await refreshingVersion; }
+        catch {
+          info = { current_version: info.current_version, owner_profile: info.owner_profile,
+            install_method: info.install_method, availability: 'unknown' };
+        }
+      }
+      if (info.install_method === 'git' && info.availability !== 'external') info = { ...info, refresh_supported: true };
+      if (info.availability === 'unknown' && lastAvailable?.current_version === info.current_version
+        && lastAvailable.owner_profile === info.owner_profile && lastAvailable.target_version) {
+        return { ...info, last_known_available_version: lastAvailable.target_version };
+      }
+      return info;
+    } catch {
       // Older dashboards may serve the running version without the update API.
       const health = await request('GET', '/health');
       const current = text(health.displayVersion, 128) ? health.displayVersion : health.version;

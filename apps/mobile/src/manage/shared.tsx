@@ -77,14 +77,14 @@ export function useManagementData<T>(call: ManageCall, operation: ManagementOper
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string>();
   const pending = useRef<AbortController>(undefined);
-  const reload = useCallback(async () => {
+  const reload = useCallback(async (requestInput: object | undefined = input) => {
     pending.current?.abort();
     const controller = new AbortController();
     pending.current = controller;
     setLoading(true);
     setError(undefined);
     try {
-      const next = await call<T>(operation, input, controller.signal);
+      const next = await call<T>(operation, requestInput, controller.signal);
       if (!controller.signal.aborted) setData(next);
     } catch (failure) {
       if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "无法加载 Hermes 数据。");

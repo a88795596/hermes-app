@@ -309,8 +309,8 @@ export function createDashboardManagement(origin: string, token: string): Dashbo
     async function perform(): Promise<unknown> {
       switch (operation) {
         case 'agent.version':
-          fields(input, []);
-          return updates.version();
+          fields(input, ['refresh']);
+          return updates.version(input.refresh === undefined ? false : flag(input.refresh, '刷新版本'));
         case 'agent.update.prepare':
           fields(input, []);
           return updates.prepare(profile_ref);

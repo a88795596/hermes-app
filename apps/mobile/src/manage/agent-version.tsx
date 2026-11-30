@@ -64,7 +64,7 @@ export function AgentVersionSection({ profiles, request, connected }: {
     : info && !owner ? "当前配对范围不包含控制台所属档案。"
     : info?.availability === "held" ? "当前更新通道保留此版本。"
     : info?.availability === "current" ? "已是最新版本"
-    : info?.availability === "unknown" ? "暂时无法确认可用版本。"
+    : info?.availability === "unknown" ? "更新源暂未返回版本，可点刷新重试。"
     : available && !info.target_version ? "有可用更新" : undefined;
 
   function prepare() {
@@ -100,13 +100,17 @@ export function AgentVersionSection({ profiles, request, connected }: {
       <View style={layout.heading}><SectionLabel>Hermes Agent</SectionLabel></View>
       <Action compact icon="refresh" title="刷新" accessibilityLabel="刷新 Hermes Agent 版本和升级状态"
         disabled={!canRead || loading || action.busy || !!preview}
-        onPress={() => { void reload(); setWatch(previous => ({ ...previous })); }} />
+        onPress={() => { void reload(data?.refresh_supported ? { refresh: true } : undefined); setWatch(previous => ({ ...previous })); }} />
     </View>
     <View>
       <View style={row}><Text style={styles.text}>当前版本</Text><Text selectable style={[styles.caption, layout.value]}>{current}</Text></View>
       {canRead && available && !!info.target_version && <View style={row}>
         <Text style={styles.text}>{info.rollback ? "回退版本" : "可用版本"}</Text>
         <Text selectable style={[styles.caption, layout.value]}>{info.target_version}</Text>
+      </View>}
+      {canRead && info?.availability === "unknown" && !!info.last_known_available_version && <View style={row}>
+        <Text style={styles.text}>上次可用版本</Text>
+        <Text selectable style={[styles.caption, layout.value]}>{info.last_known_available_version}</Text>
       </View>}
     </View>
     {canRead && error && <Notice>{error}</Notice>}
