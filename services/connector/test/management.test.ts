@@ -16,7 +16,8 @@ test('连接器协议接受不包含聊天会话的管理帧', () => {
   assert.throws(() => bridgeFrame(JSON.stringify({ ...frame('cron.list'), operation: 'config.raw' })));
 });
 
-async function dashboard(t: TestContext, respond: (method: string, url: string, body: Record<string, unknown>) => object | string) {
+async function dashboard(t: TestContext, respond: (method: string, url: string, body: Record<string, unknown>) => object | string,
+  fetchRelease: typeof fetch = async () => new Response(null, { status: 503 })) {
   const requests: string[] = [];
   const server = createServer(async (request, reply) => {
     const chunks: Buffer[] = [];
@@ -43,7 +44,7 @@ async function dashboard(t: TestContext, respond: (method: string, url: string, 
   await once(server, 'listening');
   t.after(() => { server.closeAllConnections(); server.close(); });
   const { createDashboardManagement } = await import('../src/management.js');
-  const run = createDashboardManagement(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, 'dashboard-test-token');
+  const run = createDashboardManagement(`http://127.0.0.1:${(server.address() as AddressInfo).port}`, 'dashboard-test-token', fetchRelease);
   return { run, requests };
 }
 
@@ -220,6 +221,35 @@ test('版本页从失败缓存恢复，合并并发查询，限流时保留上�
   assert.equal((await read()).last_known_available_version, undefined);
   assert.equal((await run(frame('agent.version', { refresh: 'true' }))).ok, false);
   assert.ok(requests.every(item => item.startsWith('GET ')));
+});
+
+test('原生源不可用时，官方发布页可在首次读取时提供稳定版，不能用于批准升级', async t => {
+  const native = (_method: string, path: string) => path === '/api/profiles/active' ? { current: 'work' }
+    : { install_method: 'git', current_version: '2.1', can_apply: true, behind: null, update_available: false };
+  let upstreamCalls = 0;
+  const { run } = await dashboard(t, native, async (url, init) => {
+    assert.equal(String(url), 'https://github.com/NousResearch/hermes-agent/releases/latest');
+    assert.equal(init?.redirect, 'manual');
+    assert.equal(init?.method, 'HEAD');
+    assert.equal(new Headers(init?.headers).has('authorization'), false);
+    upstreamCalls++;
+    return new Response(null, { status: 302, headers: { location: '/NousResearch/hermes-agent/releases/tag/v2.3.4' } });
+  });
+  for (const profile of ['work', 'secondary']) {
+    const read = await run(frame('agent.version', {}, profile));
+    assert.ok(read.ok);
+    assert.deepEqual(read.data, { current_version: '2.1', install_method: 'git', owner_profile: 'work',
+      refresh_supported: true, availability: 'unknown', published_stable_version: '2.3.4' });
+  }
+  assert.equal(upstreamCalls, 1);
+  assert.equal((await run(frame('agent.update.prepare'))).ok, false);
+  for (const location of ['https://example.org/NousResearch/hermes-agent/releases/tag/v2.3.4',
+    '/other/repo/releases/tag/v2.3.4', '/NousResearch/hermes-agent/releases/tag/v2.3.4-rc.1']) {
+    const other = await dashboard(t, native, async () => new Response(null, { status: 302, headers: { location } }));
+    const read = await other.run(frame('agent.version'));
+    assert.ok(read.ok);
+    assert.equal((read.data as { published_stable_version?: string }).published_stable_version, undefined);
+  }
 });
 
 test('版本页忽略其他主机任务的回执，旧控制台仍显示运行版本', async t => {

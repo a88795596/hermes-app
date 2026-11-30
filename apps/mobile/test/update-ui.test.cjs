@@ -222,6 +222,10 @@ test("升级按钮使用控制台所属档案，取消不会升级，确认后�
   assert.ok(findNode(render(), node => node.type === "Text" && node.props.children === "上次可用版本"));
   assert.ok(findNode(render(), node => node.type === "Text" && node.props.children === "2.2.1"));
   assert.equal(findNode(render(), node => node.type === "Text" && node.props.children === "可用版本"), undefined);
+  version.published_stable_version = "2.3.4";
+  assert.ok(findNode(render(), node => node.type === "Text" && node.props.children === "官方最新稳定版"));
+  assert.ok(findNode(render(), node => node.type === "Text" && node.props.children === "2.3.4"));
+  assert.equal(findNode(render(), node => node.type === "Text" && node.props.children === "上次可用版本"), undefined);
   version.availability = "available";
   await press("升级 Hermes Agent");
   await press("取消");

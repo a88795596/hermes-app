@@ -4,7 +4,7 @@ import { object, type JsonObject } from './gateway.js';
 import { NativeCommandFailure } from './native-commands.js';
 import { text, uuid } from './wire.js';
 
-type Request = (method: 'GET' | 'POST', path: string) => Promise<JsonObject>;
+type Request = (method: 'GET' | 'POST', path: string, timeoutMs?: number) => Promise<JsonObject>;
 export type HostUpdate = (profile: string, profileId: string, session: string, args: string) => Promise<string>;
 const actionId = /^[a-f0-9]{32}$/u;
 
@@ -22,16 +22,40 @@ function describe(version: AgentVersionInfo) {
   }
 }
 
-export function createDashboardUpdate(request: Request) {
+// GitHub's public latest-release page resolves the official stable tag independently of the API quota.
+function publishedStableVersion(fetchRelease: typeof fetch) {
+  const releases = 'https://github.com/NousResearch/hermes-agent/releases';
+  let cached: Promise<string | undefined> | undefined;
+  let expires = 0;
+  return () => {
+    if (cached && Date.now() < expires) return cached;
+    expires = Date.now() + 60_000;
+    cached = fetchRelease(`${releases}/latest`, { method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(3500) })
+      .then(response => {
+        const location = response.headers.get('location');
+        if (!location || ![301, 302, 303, 307, 308].includes(response.status)) return;
+        const target = new URL(location, `${releases}/latest`).href;
+        const prefix = `${releases}/tag/v`;
+        const tag = target.slice(prefix.length);
+        if (!target.startsWith(prefix) || !/^\d{1,10}\.\d{1,10}\.\d{1,10}$/u.test(tag)) return;
+        expires = Date.now() + 10 * 60_000;
+        return tag;
+      }).catch(() => undefined);
+    return cached;
+  };
+}
+
+export function createDashboardUpdate(request: Request, fetchRelease: typeof fetch = fetch) {
   const pending = new Map<string, { token: string; target: string; expires: number }>();
+  const publishedVersion = publishedStableVersion(fetchRelease);
   let lastAvailable: AgentVersionInfo | undefined;
   let refreshingVersion: Promise<AgentVersionInfo> | undefined;
   let retryUnknownAfter = 0;
 
-  async function inspect(force: boolean) {
+  async function inspect(force: boolean, timeoutMs?: number) {
     // Check and apply must use the same host-wide installation and channel.
     const [info, { current: owner }] = await Promise.all([
-      request('GET', '/hermes/update/check' + (force ? '?force=true' : '')), request('GET', '/profiles/active'),
+      request('GET', '/hermes/update/check' + (force ? '?force=true' : ''), timeoutMs), request('GET', '/profiles/active', timeoutMs),
     ]);
     if (typeof info.can_apply !== 'boolean' || typeof info.update_available !== 'boolean'
       || !text(info.install_method, 64) || !text(info.current_version, 128)) fail('Hermes 升级检查回执无效。');
@@ -54,13 +78,23 @@ export function createDashboardUpdate(request: Request) {
     return { version, target };
   }
 
+  async function withPublishedVersion(info: AgentVersionInfo): Promise<AgentVersionInfo> {
+    const published = await publishedVersion();
+    if (published) return { ...info, published_stable_version: published };
+    if (lastAvailable?.current_version === info.current_version
+      && lastAvailable.owner_profile === info.owner_profile && lastAvailable.target_version) {
+      return { ...info, last_known_available_version: lastAvailable.target_version };
+    }
+    return info;
+  }
+
   async function version(refresh = false): Promise<AgentVersionInfo> {
     try {
-      let info = (await inspect(false)).version;
+      let info = (await inspect(false, 8000)).version;
       // Hermes caches failed source checks for an hour. Share a fresh check across profiles.
       const retry = info.availability === 'unknown' && (refreshingVersion !== undefined || Date.now() >= retryUnknownAfter);
       if (info.install_method === 'git' && info.availability !== 'external' && (refresh || retry)) {
-        refreshingVersion ??= inspect(true).then(result => result.version).finally(() => {
+        refreshingVersion ??= inspect(true, 14_000).then(result => result.version).finally(() => {
           refreshingVersion = undefined;
           retryUnknownAfter = Date.now() + 60_000;
         });
@@ -71,17 +105,13 @@ export function createDashboardUpdate(request: Request) {
         }
       }
       if (info.install_method === 'git' && info.availability !== 'external') info = { ...info, refresh_supported: true };
-      if (info.availability === 'unknown' && lastAvailable?.current_version === info.current_version
-        && lastAvailable.owner_profile === info.owner_profile && lastAvailable.target_version) {
-        return { ...info, last_known_available_version: lastAvailable.target_version };
-      }
-      return info;
+      return info.availability === 'unknown' ? withPublishedVersion(info) : info;
     } catch {
       // Older dashboards may serve the running version without the update API.
       const health = await request('GET', '/health');
       const current = text(health.displayVersion, 128) ? health.displayVersion : health.version;
       if (health.ok !== true || !text(current, 128)) fail('无法读取 Hermes Agent 版本。');
-      return { current_version: current, availability: 'unknown' };
+      return withPublishedVersion({ current_version: current, availability: 'unknown' });
     }
   }
 

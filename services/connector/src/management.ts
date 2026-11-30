@@ -174,7 +174,7 @@ function filteredLogTail(raw: string, partial: boolean, level: string, component
   }).slice(-lines);
 }
 
-export function createDashboardManagement(origin: string, token: string): DashboardManagement {
+export function createDashboardManagement(origin: string, token: string, fetchRelease?: typeof fetch): DashboardManagement {
   const address = URL.parse(origin);
   if (!address || !['http:', 'https:'].includes(address.protocol) || !['127.0.0.1', '[::1]', 'localhost'].includes(address.hostname)
     || address.username || address.password || address.pathname !== '/' || address.search || address.hash || !/^[\x21-\x7e]+$/u.test(token)) {
@@ -625,10 +625,10 @@ export function createDashboardManagement(origin: string, token: string): Dashbo
       if (write) writing = false;
     }
   }
-  const updates = createDashboardUpdate(async (method, path) => {
+  const updates = createDashboardUpdate(async (method, path, timeoutMs = 28_000) => {
     try {
       const response = await fetch(new URL('/api' + path, dashboardOrigin), { method, redirect: 'error',
-        signal: AbortSignal.timeout(28_000), headers: { Accept: 'application/json', 'X-Hermes-Session-Token': token } });
+        signal: AbortSignal.timeout(timeoutMs), headers: { Accept: 'application/json', 'X-Hermes-Session-Token': token } });
       if (!response.ok) {
         await response.body?.cancel();
         if ([401, 403].includes(response.status)) throw new NativeCommandFailure('Hermes 控制台拒绝了连接器的升级管理凭据。');
@@ -642,6 +642,6 @@ export function createDashboardManagement(origin: string, token: string): Dashbo
       if (method === 'POST' || error instanceof NativeCommandFailure) throw error;
       throw new NativeCommandFailure('无法读取 Hermes 控制台的主机升级信息。');
     }
-  });
+  }, fetchRelease);
   return Object.assign(run, { updateHost: updates.command });
 }

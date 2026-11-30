@@ -64,7 +64,7 @@ export function AgentVersionSection({ profiles, request, connected }: {
     : info && !owner ? "当前配对范围不包含控制台所属档案。"
     : info?.availability === "held" ? "当前更新通道保留此版本。"
     : info?.availability === "current" ? "已是最新版本"
-    : info?.availability === "unknown" ? "更新源暂未返回版本，可点刷新重试。"
+    : info?.availability === "unknown" && !info.published_stable_version ? "更新源暂未返回版本，可点刷新重试。"
     : available && !info.target_version ? "有可用更新" : undefined;
 
   function prepare() {
@@ -108,9 +108,9 @@ export function AgentVersionSection({ profiles, request, connected }: {
         <Text style={styles.text}>{info.rollback ? "回退版本" : "可用版本"}</Text>
         <Text selectable style={[styles.caption, layout.value]}>{info.target_version}</Text>
       </View>}
-      {canRead && info?.availability === "unknown" && !!info.last_known_available_version && <View style={row}>
-        <Text style={styles.text}>上次可用版本</Text>
-        <Text selectable style={[styles.caption, layout.value]}>{info.last_known_available_version}</Text>
+      {canRead && info?.availability === "unknown" && !!(info.published_stable_version || info.last_known_available_version) && <View style={row}>
+        <Text style={styles.text}>{info.published_stable_version ? "官方最新稳定版" : "上次可用版本"}</Text>
+        <Text selectable style={[styles.caption, layout.value]}>{info.published_stable_version ?? info.last_known_available_version}</Text>
       </View>}
     </View>
     {canRead && error && <Notice>{error}</Notice>}

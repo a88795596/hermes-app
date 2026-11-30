@@ -365,6 +365,7 @@ export interface AgentVersionInfo {
   owner_profile?: string;
   target_version?: string;
   refresh_supported?: true;
+  published_stable_version?: string;
   last_known_available_version?: string;
   rollback?: true;
 }
