@@ -3,12 +3,14 @@ const { readFileSync } = require("node:fs");
 const test = require("node:test");
 const ts = require("typescript");
 
-function mount(props, platform = "ios", { infiniteHistory = false, webList } = {}) {
+function mount(props, platform = "ios", options = {}) {
+  const { infiniteHistory = false, webList } = options;
   const values = [], effects = [], calls = [];
   let cursor = 0;
   let submissions = 0;
   const exported = {};
-  const jsx = (type, props, key) => type?.name === "ConversationTranscript" ? type({ ...props, infiniteHistory }) : ({ type, props, key });
+  const jsx = (type, props, key) => type?.name === "ConversationTranscript"
+    ? type({ ...props, infiniteHistory, active: options.active }) : ({ type, props, key });
   const source = ts.transpileModule(readFileSync(require.resolve("../src/chat/conversation.tsx"), "utf8"), {
     compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS },
   }).outputText;
@@ -165,6 +167,86 @@ test("审批按首次出现的位置与消息交错，追加提问、刷新和�
   }
   detail.messages[1].text = "";
   assert.ok(order().includes("control-during"), "隐藏的空回复仍然保留其后的审批");
+});
+
+test("普通话题和持续会话首次加载长记录时默认显示最新消息", () => {
+  for (const infiniteHistory of [false, true]) {
+    const input = props();
+    input.workspace.historyByTopic = {};
+    const screen = mount(input, "ios", { infiniteHistory });
+    const initial = transcript(screen.render());
+    layout(initial, 0, 600);
+    initial.props.onContentSizeChange(390, 600);
+
+    input.workspace.detail.messages = [reply("first"), reply("latest")];
+    const list = transcript(screen.render()).props;
+    screen.calls.length = 0;
+    list.onScroll(scrollEvent(0, 1600));
+    list.onContentSizeChange(390, 1600);
+    assert.deepEqual(screen.calls.at(-1), { kind: "end" }, "首次布局上报顶部位置后仍应定位到末尾");
+
+    screen.calls.length = 0;
+    list.onScroll(scrollEvent(1000, 2000));
+    list.onContentSizeChange(390, 2000);
+    assert.deepEqual(screen.calls.at(-1), { kind: "end" }, "消息再次增高后仍应显示末尾");
+
+    screen.calls.length = 0;
+    list.onScroll(scrollEvent(0, 2000));
+    assert.deepEqual(screen.calls.at(-1), { kind: "end" }, "最后一次布局后如仍停在顶部，也应定位到末尾");
+
+    list.onScrollBeginDrag();
+    list.onScroll(scrollEvent(400, 2000));
+    screen.calls.length = 0;
+    list.onContentSizeChange(390, 2200);
+    assert.deepEqual(screen.calls, [], "上滑阅读历史后保留用户的位置");
+  }
+});
+
+test("预加载的档案首次切入时定位到末尾，手动上滑后切回保留位置", () => {
+  const input = props();
+  input.workspace.historyByTopic = {};
+  input.workspace.detail.messages = [reply("first"), reply("latest")];
+  const options = { infiniteHistory: true, active: false };
+  const screen = mount(input, "ios", options);
+  screen.render();
+  screen.calls.length = 0;
+  options.active = true;
+  const list = transcript(screen.render()).props;
+  assert.deepEqual(screen.calls, [{ kind: "end" }]);
+
+  list.onScrollBeginDrag();
+  list.onScroll(scrollEvent(400));
+  screen.calls.length = 0;
+  options.active = false;
+  screen.render();
+  options.active = true;
+  screen.render();
+  assert.deepEqual(screen.calls, []);
+});
+
+test("普通话题和持续会话都关闭 iOS 状态栏点按回顶", () => {
+  for (const infiniteHistory of [false, true]) {
+    const input = props();
+    input.workspace.historyByTopic = {};
+    const screen = mount(input, "ios", { infiniteHistory });
+    assert.equal(transcript(screen.render()).props.scrollsToTop, false);
+  }
+});
+
+test("网页通过键盘或滚动条离开底部后，消息增长保留阅读位置", () => {
+  const input = props();
+  input.workspace.detail.messages = [reply("first"), reply("latest")];
+  const screen = mount(input, "web");
+  const list = transcript(screen.render()).props;
+  list.onScroll(scrollEvent(1000));
+  list.onScroll(scrollEvent(400));
+  screen.calls.length = 0;
+  list.onContentSizeChange(390, 1800);
+  assert.deepEqual(screen.calls, []);
+
+  list.onScroll(scrollEvent(1200, 1800));
+  list.onContentSizeChange(390, 1900);
+  assert.deepEqual(screen.calls.at(-1), { kind: "end" });
 });
 
 test("通知目标异步加载后定位，后续布局变化不跳到底部", () => {

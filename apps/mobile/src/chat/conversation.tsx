@@ -478,10 +478,15 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
     scrollY.current = 0;
     focusTarget.current = Boolean(targetMessageId);
     pinned.current = !targetMessageId;
-    const y = targetMessageId ? messageOffsets.current.get(targetMessageId)?.rowTop : undefined;
-    if (y !== undefined) scroll.current?.scrollTo({ y: Math.max(0, y - transcriptTopPadding), animated: false });
-    else if (!targetMessageId) scroll.current?.scrollToEnd({ animated: false });
   }, [id, targetMessageId]);
+
+  useEffect(() => {
+    if (!active) return;
+    if (focusTarget.current && targetMessageId) {
+      const y = messageOffsets.current.get(targetMessageId)?.rowTop;
+      if (y !== undefined) scroll.current?.scrollTo({ y: Math.max(0, y - transcriptTopPadding), animated: false });
+    } else if (pinned.current) scroll.current?.scrollToEnd({ animated: false });
+  }, [active, id, targetMessageId]);
 
   useImperativeHandle(ref, () => ({ focusSubmission(topicId, submissionId) {
     if (topicId !== id) return;
@@ -498,6 +503,7 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
       ref={scroll}
       contentContainerStyle={[chat.column, chat.transcript, display.density && { gap: 3 }, minHeight !== undefined && { minHeight }]}
       keyboardShouldPersistTaps="handled"
+      scrollsToTop={false}
       maintainVisibleContentPosition={infiniteHistory && Platform.OS !== "web" ? { minIndexForVisible: 1 } : undefined}
       refreshControl={
         <RefreshControl
@@ -526,15 +532,25 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
       {...(Platform.OS === "web" && { onWheel: beginScroll, onTouchMove: beginScroll })}
       onScroll={({ nativeEvent: { contentSize, layoutMeasurement, contentOffset } }) => {
         const towardsHistory = contentOffset.y < scrollY.current;
+        const endY = contentSize.height - layoutMeasurement.height;
+        // Keyboard and scrollbar scrolling on web can leave the measured end without a drag event.
+        if (Platform.OS === "web" && active && historyGesture.current === "idle" && pinned.current &&
+          towardsHistory && Math.abs(scrollY.current - endY) <= 1) beginScroll();
         scrollY.current = contentOffset.y;
         if (webAnchor.current) maintainWebAnchor();
-        const anchor = submissionAnchor.current;
-        if (!focusTarget.current && !anchor?.following) {
-          const aboveSentMessage = anchor?.lastScroll && contentOffset.y < anchor.lastScroll.y - 1;
-          pinned.current = historyGesture.current !== "paging" && !aboveSentMessage
-            && contentSize.height - layoutMeasurement.height - contentOffset.y < 100;
+        // Layout can report the top before the initial scroll to the latest messages takes effect.
+        if (historyGesture.current !== "scrolling") {
+          if (active && pinned.current && layoutMeasurement.height > 0 && endY - contentOffset.y > 1) {
+            scroll.current?.scrollToEnd({ animated: false });
+          }
+          return;
         }
-        if (historyGesture.current === "scrolling" && towardsHistory && contentOffset.y <= 100 && !history?.error) loadOlder();
+        if (towardsHistory || !pinned.current) {
+          const sentPosition = submissionAnchor.current?.lastScroll;
+          const aboveSentMessage = sentPosition && contentOffset.y < sentPosition.y - 1;
+          pinned.current = !aboveSentMessage && endY - contentOffset.y < 100;
+        }
+        if (towardsHistory && contentOffset.y <= 100 && !history?.error) loadOlder();
       }}
       scrollEventThrottle={32}
     >
