@@ -364,6 +364,9 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
   const minHeight = anchorSpace && anchorSpace.targetMessageId === targetMessageId && submissionRowKey(anchorSpace.submissionId)
     ? anchorSpace.minHeight : undefined;
   const connected = workspace.network === "online" && workspace.connector_online === true;
+  const disconnectedStatus = workspace.network === "offline" ? "网络已断开"
+    : workspace.connector_online === false ? "连接器已离线" : undefined;
+  const confirmedIdle = workspace.activity === "idle";
   const canControl = active && connected;
   const attachmentsBlocked = connected && workspace.attachments_supported !== true;
 
@@ -589,12 +592,18 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
         const warning = !outgoing ? message.reply_status?.warning : undefined;
         const review = !outgoing ? message.reply_status?.review_summary : undefined;
         const submittedMessage = message.submission_id ? userSubmissions.get(message.submission_id) : undefined;
-        const deliveryProgress = submittedMessage?.status === "streaming" ? submittedMessage.reply_status?.progress : undefined;
+        const deliveryProgress = !disconnectedStatus && !confirmedIdle && submittedMessage?.status === "streaming"
+          ? submittedMessage.reply_status?.progress : undefined;
         const pendingProgress = outgoing && message.submission_id && !replied.has(message.submission_id) ? deliveryProgress : undefined;
-        const replyProgress = !outgoing && message.status === "streaming" ? deliveryProgress ?? message.reply_status?.progress : undefined;
-        const stopped = !outgoing && message.status === "streaming" && submittedMessage && inactiveSubmission.has(submittedMessage.status);
-        const caption = stopped ? "" : replyProgress ?? (!outgoing && !message.text && message.status === "streaming"
-          ? "Hermes 正在回复…" : messageStatus[message.status]);
+        const replyProgress = !outgoing && !disconnectedStatus && !confirmedIdle && message.status === "streaming"
+          ? deliveryProgress ?? message.reply_status?.progress : undefined;
+        const stopped = !outgoing && message.status === "streaming"
+          && (confirmedIdle || Boolean(submittedMessage && inactiveSubmission.has(submittedMessage.status)));
+        const caption = stopped ? ""
+          : message.status === "streaming" && confirmedIdle ? ""
+          : message.status === "streaming" && disconnectedStatus ? (outgoing || !submittedMessage ? disconnectedStatus : "")
+          : replyProgress ?? (!outgoing && !message.text && message.status === "streaming"
+            ? "Hermes 正在回复…" : messageStatus[message.status]);
         if (!outgoing && !message.text && !message.attachments?.length && !process?.length && !warning && !review
           && (message.status === "final" || stopped)) return null;
         const previous = entries[index - 1];
@@ -606,7 +615,7 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
             style={chat.messageGroup}>
             <View style={[chat.message, outgoing ? [chat.outgoing, { maxWidth: messageWidth }] : chat.incoming, startGroup && !display.density && chat.startGroup]}>
               {display.timestamps && !!messageTime(message) && <Text style={styles.caption}>{messageTime(message)}</Text>}
-              {!!process?.length && <ProcessTimeline steps={process} final={message.status === "final"} />}
+              {!!process?.length && <ProcessTimeline steps={process} final={message.status === "final" || stopped} />}
               {!!warning && <Notice>{warning}</Notice>}
               {(!!message.text || !!message.attachments?.length) && (
                 <View style={[
@@ -754,7 +763,8 @@ export function Conversation({
   const isModelCommand = !attachments.length && draft.trim().toLowerCase() === "/model";
   const isNativeCommand = /^\/[a-z0-9][a-z0-9_-]*(?:\s|$)/iu.test(draft.trim());
   const canRunDraftCommand = canControl || runsOnDevice(draft);
-  const activeSubmission = messages.find((message) => message.role === "user" && message.status === "streaming")?.submission_id;
+  const activeSubmission = workspace.activity === "idle" ? undefined
+    : messages.find((message) => message.role === "user" && message.status === "streaming")?.submission_id;
   const running = Boolean(activeSubmission);
   const topicBusy = sending || pending.some((item) => !item.error) || messages.some((message) => message.role === "user" &&
     ["accepted", "queued", "streaming"].includes(message.status));

@@ -160,6 +160,22 @@ test("主轮结束但后台子任务仍运行时保留流光，原生确认空�
   assert.equal(border(), undefined, "已确认的原生空闲状态覆盖过期 streaming 投影");
 });
 
+test("网络离线、连接器离线或对应提交已结束时，不持续显示输出流光", () => {
+  for (const workspace of [
+    { network: "offline", detail: { topic: { topic_id: "topic" }, messages: [{ role: "user", status: "streaming" }] } },
+    { network: "online", connector_online: false, detail: { topic: { topic_id: "topic" }, messages: [{ role: "user", status: "streaming" }] } },
+    { network: "online", connector_online: true, detail: { topic: { topic_id: "topic" }, messages: [
+      { role: "user", submission_id: "sub-1", status: "failed" },
+      { role: "assistant", submission_id: "sub-1", status: "streaming", text: "" },
+    ] } },
+  ]) {
+    const screen = mountWorkspace({ params: { page: "conversation", topicId: "topic" }, context: {
+      drafts: {}, draftAttachments: {}, workspace,
+    } });
+    assert.equal(findNode(screen.render(), (node) => node.type === "AssistantStreamBorder"), undefined);
+  }
+});
+
 function mountSettings(update, message, options = {}) {
   const { screen: settings, ...state } = mountWorkspace({ update, message, ...options,
     params: { page: "version", ...options.params } });

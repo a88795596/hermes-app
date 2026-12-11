@@ -29,6 +29,19 @@ async function applySubmission(db: PoolClient, topicId: string, id: string, stat
   await db.query("UPDATE messages SET data = (data - $3::text[]) || $2::jsonb WHERE id = $1", [submission.message_id, {
     status, ...(error ? { error } : {}),
   }, removed]);
+  if (terminal.has(status)) {
+    await db.query(
+      `UPDATE messages SET data = jsonb_set(
+         CASE
+           WHEN data ? 'reply_status' AND (data->'reply_status' - 'progress') = '{}'::jsonb THEN data - 'reply_status'
+           WHEN data ? 'reply_status' THEN jsonb_set(data, '{reply_status}', (data->'reply_status') - 'progress')
+           ELSE data
+         END,
+         '{status}', '"final"'::jsonb
+       ) WHERE topic_id = $1 AND data->>'role' = 'assistant' AND data->>'submission_id' = $2 AND data->>'status' = 'streaming'`,
+      [topicId, id],
+    );
+  }
   await touchTopic(db, topicId);
   return status === "final";
 }

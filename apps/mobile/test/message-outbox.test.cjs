@@ -741,6 +741,53 @@ test("临时查询失败不把仍在工作的会话判为空闲，后续权威�
   assert.equal(app.current.activity, "idle");
 });
 
+test("网络服务连续不可达时切入离线状态，状态查询确认空闲后主动补拉消息", async (t) => {
+  let failStatus = false;
+  let activity = "running";
+  const messages = [{ message_id: "u1", role: "user", submission_id: "sub-1", status: "streaming", text: "你好" }];
+  const app = await workspace(memoryCache(), () => {}, messages, {
+    status: async () => {
+      if (failStatus) throw new Error("无法连接服务器，请检查网络和服务器地址。");
+      return { activity };
+    },
+  });
+  t.after(app.close);
+  assert.equal(app.current.network, "online");
+  assert.equal(app.current.activity, "running");
+
+  failStatus = true;
+  await app.pollStatus();
+  assert.equal(app.current.network, "online", "单次抖动不立即判离线");
+  await app.pollStatus();
+  assert.equal(app.current.network, "offline", "连续网络失败后应切入离线并停止流式态");
+  assert.equal(app.current.activity, undefined);
+
+  failStatus = false;
+  activity = "idle";
+  await app.current.refresh();
+  await app.settle();
+  assert.equal(app.current.network, "online");
+  assert.equal(app.current.activity, "idle");
+
+  // 服务端已完成对账但通知丢失时，状态查询看到 idle 应主动补拉最新消息。
+  messages[0] = { message_id: "u1", role: "user", submission_id: "sub-1", status: "failed", error: "网络异常", text: "你好" };
+  await app.pollStatus();
+  assert.equal(app.current.detail.messages[0].status, "failed");
+});
+
+test("发送消息遇网络故障立即标记离线并展示错误提示", async (t) => {
+  const cache = memoryCache();
+  const app = await workspace(cache, async () => {
+    throw new Error("无法连接服务器，请检查网络和服务器地址。");
+  });
+  t.after(app.close);
+  assert.equal(app.current.network, "online");
+  await app.current.enqueue({ submission_id: "net-down", topic_id: "topic", text: "测试", created_at: 1 });
+  await app.settle();
+  assert.equal(app.current.network, "offline");
+  assert.match(app.current.error ?? "", /无法连接服务器/);
+});
+
 test("更改会话思考设置时立即重查，等待新回报期间保留模型和上下文", async (t) => {
   const status = { activity: "idle", model: "model", context_usage: { used: 10, max: 100 } };
   let selected, release;

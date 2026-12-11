@@ -56,6 +56,14 @@ function boolean(value: unknown, field: string): boolean {
   return typeof value === "boolean" ? value : invalid(field);
 }
 
+function errorText(value: unknown): string | undefined {
+  if (typeof value === "string") return value.trim() || undefined;
+  if (isRecord(value)) {
+    return errorText(value.message) ?? errorText(value.error) ?? errorText(value.detail) ?? errorText(value.text);
+  }
+  return undefined;
+}
+
 export interface CanonicalEvent {
   sessionId: string;
   type: string;
@@ -81,7 +89,7 @@ export function parseCanonicalEvent(frame: unknown): CanonicalEvent | undefined 
     replayEpoch: id(gap ? payload.replay_epoch : params.replay_epoch, "replay_epoch"),
     sequence: integer(gap ? payload.latest_seq : params.seq, "事件序号"),
     authorityEpoch: params.authority_epoch == null ? undefined : integer(params.authority_epoch, "authority_epoch"),
-    admissionId: params.admission_id == null ? undefined : id(params.admission_id, "admission_id"),
+    admissionId: params.admission_id == null || params.admission_id === "" ? undefined : id(params.admission_id, "admission_id"),
     executionGeneration: params.execution_generation == null
       ? undefined
       : integer(params.execution_generation, "execution_generation"),
@@ -103,6 +111,7 @@ export interface CanonicalAdmission {
   executionGeneration: string | null;
   finalText?: string;
   responseReused?: true;
+  error?: string;
 }
 
 function parseAdmission(value: CanonicalRecord): CanonicalAdmission {
@@ -112,6 +121,8 @@ function parseAdmission(value: CanonicalRecord): CanonicalAdmission {
     invalid("受理记录状态");
   }
   const result = isRecord(value.result) ? value.result : undefined;
+  const error = errorText(result?.error) ?? errorText(result?.error_message)
+    ?? errorText(value.error) ?? errorText(value.failure_reason);
   return {
     kind: "admission",
     admissionId: id(value.admission_id, "admission_id"),
@@ -126,6 +137,7 @@ function parseAdmission(value: CanonicalRecord): CanonicalAdmission {
       : integer(value.execution_generation, "execution_generation"),
     finalText: typeof result?.final_response === "string" ? result.final_response : undefined,
     ...(result?.response_reused === true ? { responseReused: true } : {}),
+    ...(error ? { error } : {}),
   };
 }
 
@@ -313,16 +325,27 @@ export type TurnOutcome = "completed" | "failed" | "cancelled" | "unknown";
 export function normalizeTurnOutcome(outcome: unknown, status?: unknown): TurnOutcome {
   switch (outcome) {
     case "steered":
-    case "completed": return "completed";
-    case "failed": return "failed";
+    case "completed":
+    case "complete": return "completed";
+    case "failed":
+    case "error":
+    case "timeout":
+    case "timed_out": return "failed";
     case "interrupted":
-    case "cancelled": return "cancelled";
+    case "cancelled":
+    case "canceled": return "cancelled";
     case null:
     case undefined:
       switch (status) {
-        case "complete": return "completed";
-        case "error": return "failed";
-        case "interrupted": return "cancelled";
+        case "complete":
+        case "completed": return "completed";
+        case "error":
+        case "failed":
+        case "timeout":
+        case "timed_out": return "failed";
+        case "interrupted":
+        case "cancelled":
+        case "canceled": return "cancelled";
       }
   }
   return "unknown";
@@ -340,7 +363,8 @@ export type CanonicalProjection =
   | ({ type: "message.delta"; text: string | null; offset?: number } & SegmentIdentity)
   | ({ type: "message.interim"; text: string; alreadyStreamed: boolean } & SegmentIdentity)
   | ({ type: "message.complete"; text?: string; reasoning?: string; outcome: TurnOutcome; submissionId?: string; rowId?: string;
-       responseReused: boolean } & TurnIdentity)
+       responseReused: boolean; error?: string } & TurnIdentity)
+  | ({ type: "error"; message?: string; recoverable?: boolean } & TurnIdentity)
   | ({ type: "reasoning.delta" | "reasoning.available"; text: string } & TurnIdentity)
   | { type: "tool.start" | "tool.complete"; admissionId?: string; toolId: string; name: string;
       status: "running" | "succeeded" | "failed" | "unknown" }
@@ -394,19 +418,39 @@ export function normalizeCanonicalEvent(event: CanonicalEvent): CanonicalProject
       return { type, admissionId: event.admissionId, text: payload.text };
     case "message.complete": {
       const identity = turnIdentity(event);
-      const admissionId = payload.admission_id == null ? identity.admissionId : id(payload.admission_id, "admission_id");
+      const admissionId = payload.admission_id == null || payload.admission_id === ""
+        ? identity.admissionId : id(payload.admission_id, "admission_id");
       if (identity.admissionId && identity.admissionId !== admissionId) invalid("完成事件的 admission_id");
       const text = typeof payload.text === "string" ? payload.text
         : typeof payload.content === "string" ? payload.content : undefined;
       const persisted = payload.persisted_turn == null ? {} : record(payload.persisted_turn, "已持久化的对话轮次");
+      const outcome = normalizeTurnOutcome(payload.outcome, payload.status);
+      const error = errorText(payload.error) ?? errorText(payload.error_message) ?? errorText(payload.failure_reason)
+        ?? (outcome === "failed" ? errorText(payload.message) : undefined);
       return {
-        type, ...identity, admissionId, text, outcome: normalizeTurnOutcome(payload.outcome, payload.status),
+        type, ...identity, admissionId, text, outcome,
         reasoning: typeof payload.reasoning === "string" ? payload.reasoning : undefined,
         submissionId: persisted.submission_id == null ? undefined : id(persisted.submission_id, "submission_id"),
         rowId: persisted.final_assistant_row_id == null
           ? undefined
           : integer(persisted.final_assistant_row_id, "final_assistant_row_id"),
         responseReused: payload.response_reused === true,
+        ...(error ? { error } : {}),
+      };
+    }
+    case "error":
+    case "message.error": {
+      const identity = turnIdentity(event);
+      const admissionId = payload.admission_id == null || payload.admission_id === ""
+        ? identity.admissionId : id(payload.admission_id, "admission_id");
+      if (identity.admissionId && identity.admissionId !== admissionId) invalid("错误事件的 admission_id");
+      const message = errorText(payload.message) ?? errorText(payload.error) ?? errorText(payload.text)
+        ?? errorText(payload.detail) ?? errorText(payload.failure_reason);
+      const recoverable = typeof payload.recoverable === "boolean" ? payload.recoverable : undefined;
+      return {
+        type: "error", ...identity, admissionId,
+        ...(message ? { message } : {}),
+        ...(recoverable === undefined ? {} : { recoverable }),
       };
     }
     case "tool.start":

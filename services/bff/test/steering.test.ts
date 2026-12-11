@@ -43,7 +43,18 @@ async function setup(t: TestContext) {
       else if (sql.startsWith("INSERT INTO commands")) commands.set(String(args[0]), { payload: args[2] as Command, receipt: args[3], result: null });
       else if (sql.startsWith("UPDATE commands SET result")) commands.get(String(args[0]))!.result = args[1] as CommandResult;
       else if (sql.startsWith("UPDATE submissions SET data")) submissions.get(String(args[0]))!.data = args[1] as { status: string };
-      else if (sql.startsWith("UPDATE messages SET data")) {
+      else if (sql.startsWith("UPDATE messages SET data") && sql.includes("data->>'role' = 'assistant'")) {
+        for (const entry of messages.values()) {
+          if (entry.topic_id === args[0] && entry.data.role === "assistant"
+            && entry.data.submission_id === args[1] && entry.data.status === "streaming") {
+            const { progress: _progress, ...rest } = entry.data.reply_status ?? {};
+            entry.data = {
+              ...entry.data, status: "final",
+              ...(Object.keys(rest).length ? { reply_status: rest } : { reply_status: undefined }),
+            };
+          }
+        }
+      } else if (sql.startsWith("UPDATE messages SET data")) {
         const message = messages.get(String(args[0]))!;
         const { error: _error, ...previous } = message.data;
         message.data = { ...previous, ...args[1] as Partial<Message> };

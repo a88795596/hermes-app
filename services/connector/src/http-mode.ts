@@ -5,7 +5,7 @@ import { attachmentBytes, attachmentFilename, type DownloadAttachment, type Rece
 import { deliveryInstructions } from './delivery-context.js';
 import { integer, object, string } from './gateway.js';
 import type { JsonObject, WebappAccess } from './gateway.js';
-import { addProcessText, removeStreamedCommentary, updateProcessTool } from './message-process.js';
+import { addProcessText, redactProcessText, removeStreamedCommentary, updateProcessTool } from './message-process.js';
 import { DefaultModelSettings, hasModel, modelCatalog } from './models.js';
 import { createNativeCommands, enableNativeCommands, NativeCommandFailure, nativeStatusOutput, nativeTitle, resolveNativeCommand, type NativeCommands } from './native-commands.js';
 import type { createDashboardManagement } from './management.js';
@@ -21,10 +21,19 @@ const profileName = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 function terminalStatus(status: unknown): 'final' | 'failed' | 'cancelled' | 'unknown' | undefined {
   switch (status) {
     case 'completed': return 'final';
-    case 'failed': return 'failed';
-    case 'cancelled': return 'cancelled';
+    case 'failed':
+    case 'error':
+    case 'timeout':
+    case 'timed_out': return 'failed';
+    case 'cancelled':
+    case 'canceled': return 'cancelled';
     case 'interrupted': return 'unknown';
   }
+}
+
+function runErrorMessage(data: JsonObject | undefined): string | undefined {
+  const raw = string(object(data?.error)?.message) ?? string(data?.error) ?? string(data?.error_message);
+  return raw ? boundedText(redactProcessText(raw).trim(), 1024).trim() || undefined : undefined;
 }
 
 function httpId(...identity: unknown[]): string {
@@ -206,7 +215,7 @@ export function createHttpConnector({ url, token, send, spool, downloadAttachmen
       ...(turn.process?.length ? { process: turn.process } : {}) };
   }
 
-  async function finishRun(binding: Binding, turn: Turn, state: NonNullable<ReturnType<typeof terminalStatus>>, output: unknown) {
+  async function finishRun(binding: Binding, turn: Turn, state: NonNullable<ReturnType<typeof terminalStatus>>, output: unknown, failureDetail?: string) {
     const saved = JSON.parse(turn.text) as RunState;
     const source = state === 'final' && typeof output === 'string' ? boundedText(output, 256 * 1024) : saved.text;
     const received = state === 'final' && receiveAttachments
@@ -218,7 +227,7 @@ export function createHttpConnector({ url, token, send, spool, downloadAttachmen
       type: 'control', ...control, submission_id: turn.submissionId, status: state === 'unknown' ? 'unknown' : 'closed',
     }));
     if (text || saved.text || updated.process?.length || attachments?.length) frames.push(message(updated, 'final', text));
-    const error = state === 'unknown' ? unknown : state === 'failed' ? 'Hermes 报告执行失败' : undefined;
+    const error = state === 'unknown' ? unknown : state === 'failed' ? (failureDetail || 'Hermes 报告执行失败') : undefined;
     if (state !== turn.status || error) {
       frames.push({ type: 'submission', submission_id: turn.submissionId, status: state, ...(error ? { error } : {}) });
     }
@@ -334,7 +343,7 @@ export function createHttpConnector({ url, token, send, spool, downloadAttachmen
             if (drain) await Promise.race([drain, delay(1500, undefined, { signal, ref: false })]);
             if (signal.aborted) return;
             const latest = spool.turn(binding.topicId, id);
-            if (latest?.submissionId) await finishRun(binding, latest, finished, data?.output);
+            if (latest?.submissionId) await finishRun(binding, latest, finished, data?.output, runErrorMessage(data));
             if (finished === 'final') await syncTitle(binding);
             return;
           }
@@ -398,7 +407,7 @@ export function createHttpConnector({ url, token, send, spool, downloadAttachmen
         const state = terminalStatus(data.status);
         if (state && state !== 'unknown') {
           watchers.get(turn.admissionId)?.abort();
-          await finishRun(binding, turn, state, data.output);
+          await finishRun(binding, turn, state, data.output, runErrorMessage(data));
         }
       }
       if (spool.activeTurns(binding.topicId).length) await delay(250, undefined, { signal: shutdown.signal });

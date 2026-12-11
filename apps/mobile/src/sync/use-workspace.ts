@@ -48,6 +48,18 @@ const pendingKey = (id: string) => `pending:${id}`;
 const revokeError = (error: unknown) => error instanceof ApiError && error.status === 401;
 const isPermanentApiFailure = (error: unknown): error is ApiError =>
   error instanceof ApiError && !error.retryable && error.status !== 429;
+const inactiveSubmission = new Set<Message["status"]>(["final", "failed", "unknown", "cancelled"]);
+function activeStreamingIds(messages: Message[]) {
+  const inactive = new Set<string>();
+  for (const message of messages) {
+    if (message.role === "user" && message.submission_id && inactiveSubmission.has(message.status)) {
+      inactive.add(message.submission_id);
+    }
+  }
+  return messages.filter((message) => message.status === "streaming"
+    && !(message.role === "assistant" && message.submission_id && inactive.has(message.submission_id)))
+    .map((message) => message.message_id).join(",");
+}
 
 export function useWorkspace(session: Session, routedTopicId: string | null, localTopic: boolean, streamProfile?: { profileId?: string }) {
   const [cache, setCache] = useState<Cache>();
@@ -100,8 +112,7 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
   const hasRemoteTopic = !(localTopic || streamTopic) || detail?.topic.topic_id === topicId
     || directory.topics.some((topic) => topic.topic_id === topicId);
   const remoteId = hasRemoteTopic ? topicId : null;
-  const streamingIds = detail?.topic.topic_id === topicId
-    ? detail.messages.filter((message) => message.status === "streaming").map((message) => message.message_id).join(",") : "";
+  const streamingIds = detail?.topic.topic_id === topicId ? activeStreamingIds(detail.messages) : "";
   const active = useRef(true);
   const visibleTopic = useRef(topicId);
   const remoteTopic = useRef(remoteId);
@@ -289,35 +300,6 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
   }, [cache, cachedStatus, topicId, sessionEnded]);
 
   const pollingTopicId = foreground && !sessionEnded && network !== "offline" && directory.connector_online ? remoteId : null;
-  useEffect(() => {
-    setLiveActivity((current) => current?.topicId === pollingTopicId ? current : undefined);
-    if (!cache || !pollingTopicId) return;
-    const db = cache;
-    const abort = new AbortController();
-    const id = pollingTopicId;
-    let lastSaved: string | undefined;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    async function poll() {
-      try {
-        const { activity, ...status } = await call<SessionStatus>(`/topics/${id}/status`, { signal: abort.signal });
-        if (abort.signal.aborted || revoked.current) return;
-        setLiveActivity({ topicId: id, streamingIds, activity });
-        const reading = { reasoningSetting, status };
-        const serialized = JSON.stringify(reading);
-        if (serialized !== lastSaved) {
-          setStatusByTopic((current) => ({ ...current, [id]: reading }));
-          await db.set(statusKey(id), reading);
-          lastSaved = serialized;
-        }
-      } catch {
-        // 保留最后确认的状态，下一次轮询会重试。
-      } finally {
-        if (!abort.signal.aborted) timer = setTimeout(poll, 3000);
-      }
-    }
-    void poll();
-    return () => { abort.abort(); clearTimeout(timer); };
-  }, [cache, call, pollingTopicId, reasoningSetting, streamingIds]);
 
   const createTopic = useCallback((id: string, profileId: string, signal?: AbortSignal) => call<Topic>("/topics", {
     method: "POST", body: { request_id: id, profile_id: profileId }, signal,
@@ -422,6 +404,7 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
         if (next !== snapshot) await cache.set(topicKey(id), snapshot);
         await cache.set(recent ? recentKey(id) : topicKey(id), next);
         if (active.current && !revoked.current) {
+          setNetwork((current) => current === "offline" ? "online" : current);
           if (recent) {
             const previous = histories.current[id];
             let history = recentHistory(next, previous);
@@ -457,6 +440,7 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
         }
         if (visibleTopic.current === id) {
           if (!isPermanentApiFailure(failure)) syncNeedsRetry.current = true;
+          if (!(failure instanceof ApiError)) setNetwork("offline");
           setError(failure instanceof Error ? failure.message : "无法刷新话题。");
         }
         throw failure;
@@ -468,6 +452,54 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
     detailLoads.current.set(id, { recent, task });
     return notificationSignal ? request : task;
   }, [cache, call, updateHistory]);
+
+  useEffect(() => {
+    setLiveActivity((current) => current?.topicId === pollingTopicId ? current : undefined);
+    if (!cache || !pollingTopicId) return;
+    const db = cache;
+    const abort = new AbortController();
+    const id = pollingTopicId;
+    let lastSaved: string | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let failures = 0;
+    let idleSyncs = 0;
+    async function poll() {
+      try {
+        const { activity, ...status } = await call<SessionStatus>(`/topics/${id}/status`, { signal: abort.signal });
+        if (abort.signal.aborted || revoked.current) return;
+        failures = 0;
+        setLiveActivity({ topicId: id, streamingIds, activity });
+        const reading = { reasoningSetting, status };
+        const serialized = JSON.stringify(reading);
+        if (serialized !== lastSaved) {
+          setStatusByTopic((current) => ({ ...current, [id]: reading }));
+          await db.set(statusKey(id), reading);
+          lastSaved = serialized;
+        }
+        if (activity === "idle" && streamingIds && idleSyncs < 3) {
+          idleSyncs += 1;
+          void loadTopic(id);
+        }
+      } catch (failure) {
+        if (abort.signal.aborted || revoked.current) return;
+        if (failure instanceof ApiError && failure.code === "CONNECTOR_OFFLINE") {
+          void loadDirectory();
+        } else if (!(failure instanceof ApiError)) {
+          failures += 1;
+          if (failures >= 2) {
+            syncNeedsRetry.current = true;
+            setNetwork("offline");
+            setError(failure instanceof Error ? failure.message : "无法连接服务器，请检查网络和服务器地址。");
+          }
+        }
+        // 单次查询失败保留最后确认的状态，下一次轮询会重试。
+      } finally {
+        if (!abort.signal.aborted) timer = setTimeout(poll, 3000);
+      }
+    }
+    void poll();
+    return () => { abort.abort(); clearTimeout(timer); };
+  }, [cache, call, loadDirectory, loadTopic, pollingTopicId, reasoningSetting, streamingIds]);
 
   const loadOlderHistory = useCallback(async (id: string) => {
     const current = histories.current[id];
@@ -635,7 +667,14 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
               await cache.set(pendingKey(item.submission_id), { ...item, error: next.topic.error ?? "Hermes 无法创建此会话。" });
               continue;
             }
-            if (!isPermanentApiFailure(failure)) break;
+            if (!isPermanentApiFailure(failure)) {
+              syncNeedsRetry.current = true;
+              if (!(failure instanceof ApiError)) {
+                setNetwork("offline");
+                setError(failure instanceof Error ? failure.message : "无法发送消息。");
+              }
+              break;
+            }
             await cache.set(pendingKey(item.submission_id), { ...item, error: failure.message });
             continue;
           }
@@ -763,7 +802,11 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
         };
         socket.onerror = () => socket?.close();
         socket.onclose = backoff;
-      } catch {
+      } catch (failure) {
+        if (active.current && !revoked.current && !closed && !(failure instanceof ApiError)) {
+          syncNeedsRetry.current = true;
+          setNetwork("offline");
+        }
         backoff();
       }
     }

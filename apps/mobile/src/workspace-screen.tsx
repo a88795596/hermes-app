@@ -4,7 +4,7 @@ import { useCallback, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, BackHandler, Keyboard, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import Animated, { FadeIn, FadeOut } from "react-native-reanimated";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { DEFAULT_TOPIC_TITLE, topicTitlePreview } from "@hermes-mobile/protocol";
+import { DEFAULT_TOPIC_TITLE, topicTitlePreview, type Message } from "@hermes-mobile/protocol";
 import { Conversation, ConversationTranscript } from "./chat/conversation";
 import { AssistantStreamBorder } from "./chat/assistant-stream-border";
 import { ComposerSheet, PickerRow } from "./chat/composer-menu";
@@ -42,6 +42,17 @@ type WorkspaceParams = {
   archived?: string;
 };
 const tabs = Object.keys(sections) as Section[];
+const inactiveSubmission = new Set<Message["status"]>(["final", "failed", "unknown", "cancelled"]);
+function hasActiveStreaming(messages: Message[]) {
+  const inactive = new Set<string>();
+  for (const message of messages) {
+    if (message.role === "user" && message.submission_id && inactiveSubmission.has(message.status)) {
+      inactive.add(message.submission_id);
+    }
+  }
+  return messages.some((message) => message.status === "streaming"
+    && !(message.role === "assistant" && message.submission_id && inactive.has(message.submission_id)));
+}
 
 function BackLink({ title, onPress, children }: { title: string; onPress: () => void; children?: ReactNode }) {
   const { colors, styles } = useTheme();
@@ -487,9 +498,10 @@ function Workspace({ params }: { params: WorkspaceParams }) {
           onAttachmentsChange={(value) => setDraftAttachments((current) => ({ ...current, [id]: value }))}
         />
         {infiniteHome && profilePicker}
-        {workspace.detail?.topic.topic_id === id && (workspace.activity === undefined
-          ? workspace.detail.messages.some((message) => message.status === "streaming")
-          : workspace.activity === "running") && <AssistantStreamBorder />}
+        {workspace.detail?.topic.topic_id === id && workspace.network !== "offline" && workspace.connector_online !== false
+          && (workspace.activity === undefined
+            ? hasActiveStreaming(workspace.detail.messages)
+            : workspace.activity === "running") && <AssistantStreamBorder />}
       </View>
     );
   }

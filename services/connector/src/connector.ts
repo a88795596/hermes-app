@@ -8,7 +8,7 @@ import {
   canonicalInteger, encodeControlResponse, normalizeCanonicalEvent, normalizeTurnOutcome,
   parseAdmissionReceipt, parseCanonicalEvent, parseControlReceipt, parseServerRequest, parseSessionSnapshot,
 } from '@hermes-mobile/hermes-adapter';
-import type { CanonicalAdmission, CanonicalPrompt, ServerRequest, SessionSnapshot } from '@hermes-mobile/hermes-adapter';
+import type { CanonicalAdmission, CanonicalPrompt, PendingAdmission, ServerRequest, SessionSnapshot } from '@hermes-mobile/hermes-adapter';
 import type { Command, CommandResult, ConnectorEvent, Control, NativeCommand, NativeCommandResult, SessionStatus, TopicQuery, TopicQueryData } from '@hermes-mobile/protocol';
 import { compressionCommand, isReadOnlyChatCommand, isReasoningEffort, MAX_CLARIFY_CHOICE_BYTES, MAX_MESSAGE_PROCESS_TEXT_BYTES } from '@hermes-mobile/protocol';
 import { attachmentBytes, attachmentFilename, hasReceivedAttachments, type DownloadAttachment, type ReceiveAttachments } from './attachments.js';
@@ -62,6 +62,8 @@ type Session = {
   cursor?: Cursor;
   targets: Map<string, Target>;
   reasoning: Map<string, string>;
+  errors: Map<string, string>;
+  resuming?: boolean;
   breakdown?: { revision: string; model?: string; expires: number; usage?: SessionStatus['context_usage'] };
 };
 
@@ -119,6 +121,7 @@ export class CanonicalConnector {
   readonly #receiving = new Set<string>();
   readonly #commandQueues = new Map<string, Promise<void>>();
   readonly #compressing = new Map<string, Promise<void>>();
+  readonly #reconciling = new Map<string, Promise<void>>();
   readonly #defaultModels: DefaultModelSettings;
   readonly #nativeWatchers = new Set<string>();
   readonly #historyConfirmations = new Map<string, { binding: Binding; epoch: string; instance: string;
@@ -163,6 +166,7 @@ export class CanonicalConnector {
     this.#profiles.clear();
     this.#sessions.clear();
     this.#attaching.clear();
+    this.#reconciling.clear();
     this.#historyConfirmations.clear();
   }
 
@@ -260,6 +264,8 @@ export class CanonicalConnector {
         const raw = await gateway.rpc('session.resume', { session_id, omit_messages: true }, undefined, Math.max(1, deadline - Date.now()));
         const snapshot = parseSessionSnapshot(raw);
         this.#checkSnapshot(session, snapshot);
+        const stale = this.#staleTurns(topic_id, snapshot);
+        if (stale.length) void this.#scheduleReconcile(session, stale, { snapshot });
         const info = object(raw.info);
         if (info?.profile_id !== binding.profileId) throw new Error('Hermes 返回了意外的配置档案');
         const status = sessionStatus({ ...info, running: snapshot.running, message_count: raw.message_count },
@@ -412,7 +418,7 @@ export class CanonicalConnector {
         const created = { topicId, sessionId: snapshot.sessionId, profileId: gateway.identity.profileId, profileRef: ref };
         this.spool.finish(id, { ...result(id, 'ok', { session_id: created.sessionId }) }, created);
         this.#bindings.set(topicId, created);
-        const session: Session = { binding: created, gateway, targets: new Map(), reasoning: new Map() };
+        const session: Session = { binding: created, gateway, targets: new Map(), reasoning: new Map(), errors: new Map() };
         if (gateway.connected) {
           this.#sessions.set(topicId, session);
           session.buffer = {
@@ -670,6 +676,7 @@ export class CanonicalConnector {
       if (claim?.steering !== false || !snapshot.running || receipt?.status !== 'started' || !receipt.executionGeneration
         || receipt.executionGeneration !== snapshot.executionGeneration
         || receipt.authorityEpoch !== session.gateway.identity.authorityEpoch) {
+        await this.#scheduleReconcile(session, [turn], { snapshot });
         finish('error', { error: '此消息已结束执行' });
         return;
       }
@@ -1018,7 +1025,7 @@ export class CanonicalConnector {
     if (gateway.identity.profileId !== binding.profileId) throw new GatewayRefusal(4001, 'profile_mismatch');
     const session: Session = {
       binding, gateway, cursor: this.spool.cursor(binding.topicId), buffer: { frames: [], bytes: 0 },
-      targets: new Map(), reasoning: new Map(),
+      targets: new Map(), reasoning: new Map(), errors: new Map(), resuming: true,
     };
     this.#sessions.set(binding.topicId, session);
     try {
@@ -1041,6 +1048,7 @@ export class CanonicalConnector {
       if (!this.#currentSession(session)) throw new GatewayRefusal(4001, 'session_identity_mismatch');
       this.#checkSnapshot(session, snapshot);
       this.#restoreSnapshot(session, snapshot);
+      session.resuming = false;
       await this.#enableReasoning(session);
       for (const turn of this.spool.activeTurns(binding.topicId)) {
         try {
@@ -1048,7 +1056,9 @@ export class CanonicalConnector {
           this.#applyReceipt(session, receipt, turn.submissionId);
         } catch (error) {
           if (!knownRefusal(error)) throw error;
-          if (turn.submissionId) this.#setTurn(session, { ...turn, status: 'unknown' }, [turn.admissionId, 'missing']);
+          if (turn.submissionId) {
+            this.#setTurn(session, { ...turn, status: 'unknown' }, [turn.admissionId, 'missing'], false, undefined, 'Hermes 无法确认执行结果');
+          }
         }
       }
       return session;
@@ -1137,7 +1147,95 @@ export class CanonicalConnector {
     return receipt;
   }
 
-  #applyReceipt(session: Session, receipt: CanonicalAdmission, submissionId: string | null): void {
+  #staleTurns(topicId: string, state: { running?: boolean; pending?: PendingAdmission[] }): Turn[] {
+    if (state.pending === undefined && state.running !== false) return [];
+    const pendingIds = state.pending ? new Set(state.pending.map((item) => item.admissionId)) : undefined;
+    return this.spool.activeTurns(topicId).filter((turn) => {
+      if (turn.status !== 'queued' && turn.status !== 'streaming') return false;
+      if (pendingIds && !pendingIds.has(turn.admissionId)) return true;
+      return state.running === false && turn.status === 'streaming';
+    });
+  }
+
+  #scheduleReconcile(
+    session: Session,
+    turns: Turn[],
+    options: { error?: string; explicitError?: boolean; idleHint?: boolean; snapshot?: SessionSnapshot } = {},
+  ): Promise<void> {
+    const topicId = session.binding.topicId;
+    const ids = [...new Set(turns.map((turn) => turn.admissionId))];
+    if (!ids.length) return Promise.resolve();
+    const previous = this.#reconciling.get(topicId) ?? Promise.resolve();
+    const task = previous.catch(() => {}).then(() => this.#reconcileTurns(session, ids, options));
+    this.#reconciling.set(topicId, task);
+    void task.finally(() => {
+      if (this.#reconciling.get(topicId) === task) this.#reconciling.delete(topicId);
+    }).catch(() => {});
+    return task;
+  }
+
+  async #reconcileTurns(
+    session: Session,
+    admissionIds: string[],
+    options: { error?: string; explicitError?: boolean; idleHint?: boolean; snapshot?: SessionSnapshot } = {},
+  ): Promise<void> {
+    const topicId = session.binding.topicId;
+    if (!this.#currentSession(session) || !session.gateway.connected || this.spool.nativePending(topicId).length) return;
+    let confirmedIdle: SessionSnapshot | undefined;
+    for (const admissionId of admissionIds) {
+      if (!this.#currentSession(session) || !session.gateway.connected || this.spool.nativePending(topicId).length) return;
+      const turn = this.spool.turn(topicId, admissionId);
+      if (!turn || (turn.status !== 'queued' && turn.status !== 'streaming')) continue;
+      const observedError = options.error ?? session.errors.get(admissionId);
+      try {
+        const receipt = await this.#receipt(session, admissionId);
+        if (!this.#currentSession(session) || this.spool.nativePending(topicId).length) return;
+        const nextStatus = receiptStatus(receipt);
+        if (nextStatus === 'final' || nextStatus === 'failed' || nextStatus === 'cancelled' || nextStatus === 'unknown') {
+          this.#applyReceipt(session, receipt, turn.submissionId, observedError);
+          continue;
+        }
+        // 回执仍显示执行中但会话已报告空闲或非可恢复错误时，向网关二次核对当前运行态。
+        if (turn.status === 'streaming' && (options.explicitError || options.idleHint || options.snapshot?.running === false)) {
+          if (!confirmedIdle) {
+            const raw = await session.gateway.rpc('session.resume', {
+              session_id: session.binding.sessionId, omit_messages: true,
+            });
+            const fresh = parseSessionSnapshot(raw);
+            this.#checkSnapshot(session, fresh);
+            confirmedIdle = fresh;
+          }
+          if (!this.#currentSession(session) || this.spool.nativePending(topicId).length) return;
+          const stillPending = confirmedIdle.pending.some((item) => item.admissionId === admissionId);
+          if (!confirmedIdle.running && !stillPending) {
+            const latest = this.spool.turn(topicId, admissionId);
+            if (!latest || latest.status !== 'streaming') continue;
+            const status: Turn['status'] = options.explicitError || observedError ? 'failed' : 'unknown';
+            const detail = observedError ?? (status === 'failed'
+              ? 'Hermes 报告执行失败' : 'Hermes 会话已停止运行，未能确认此消息的执行结果。');
+            const reasoning = session.reasoning.get(admissionId);
+            session.reasoning.delete(admissionId);
+            session.errors.delete(admissionId);
+            this.#setTurn(session, {
+              ...latest, status,
+              process: reasoning ? addProcessText(latest.process, 'reasoning', redactProcessText(reasoning)) : latest.process,
+            }, [admissionId, 'reconciled', status, confirmedIdle.replayEpoch, confirmedIdle.lastSequence],
+            status === 'failed', undefined, detail);
+          }
+        }
+      } catch (error) {
+        if (!knownRefusal(error)) continue;
+        const latest = this.spool.turn(topicId, admissionId);
+        if (!latest || (latest.status !== 'queued' && latest.status !== 'streaming')) continue;
+        const status: Turn['status'] = options.explicitError && observedError ? 'failed' : 'unknown';
+        const detail = observedError ?? (status === 'failed' ? 'Hermes 报告执行失败' : 'Hermes 无法确认执行结果');
+        session.errors.delete(admissionId);
+        this.#setTurn(session, { ...latest, status }, [admissionId, 'missing'], status === 'failed', undefined, detail);
+      }
+    }
+  }
+
+  #applyReceipt(session: Session, receipt: CanonicalAdmission, submissionId: string | null, fallbackError?: string): void {
     const previous = this.spool.turn(session.binding.topicId, receipt.admissionId);
     const status = receiptStatus(receipt);
     const finalText = receipt.responseReused ? reusedReplyText(previous, receipt.finalText) : receipt.finalText;
@@ -1149,14 +1247,23 @@ export class CanonicalConnector {
       && status !== 'queued') return;
     const reasoning = session.reasoning.get(receipt.admissionId);
     const terminal = status === 'final' || status === 'cancelled' || status === 'failed';
-    if (terminal) session.reasoning.delete(receipt.admissionId);
+    const capturedError = session.errors.get(receipt.admissionId);
+    if (terminal) {
+      session.reasoning.delete(receipt.admissionId);
+      session.errors.delete(receipt.admissionId);
+    }
+    const turnError = status === 'failed'
+      ? receipt.error ?? fallbackError ?? capturedError ?? (text ? undefined : 'Hermes 报告执行失败')
+      : status === 'unknown'
+        ? receipt.error ?? fallbackError ?? capturedError ?? 'Hermes 无法确认执行结果'
+        : undefined;
     this.#setTurn(session, {
       topicId: session.binding.topicId, admissionId: receipt.admissionId, submissionId, text, status,
       replyMessageId: previous?.replyMessageId,
       replyStatus: previous?.replyStatus,
       process: terminal && reasoning ? addProcessText(previous?.process, 'reasoning', redactProcessText(reasoning)) : previous?.process,
     }, [receipt.admissionId, 'receipt', status, receipt.authorityEpoch, receipt.executionGeneration ?? ''],
-    terminal);
+    terminal, undefined, turnError);
   }
 
   #route(profileRef: string, frame: JsonObject, bytes: number): void {
@@ -1259,6 +1366,20 @@ export class CanonicalConnector {
           this.#applyReceipt(session, receipt, receipt.submissionId);
         }
       }
+      if (!session.resuming) {
+        const stale = this.#staleTurns(binding.topicId, projection);
+        if (stale.length) void this.#scheduleReconcile(session, stale, { idleHint: projection.running === false });
+      }
+    } else if (projection?.type === 'error') {
+      const target = projection.admissionId
+        ? [this.spool.turn(binding.topicId, projection.admissionId)].filter((turn): turn is Turn => !!turn)
+        : this.spool.activeTurns(binding.topicId).filter((turn) => turn.status === 'streaming' || turn.status === 'queued');
+      if (projection.message) {
+        for (const turn of target) session.errors.set(turn.admissionId, projection.message);
+      }
+      if (!session.resuming && projection.recoverable !== true && target.length) {
+        void this.#scheduleReconcile(session, target, { error: projection.message, explicitError: true });
+      }
     } else if (projection?.type === 'steering.applied') {
       const turn = this.spool.turn(binding.topicId, projection.admissionId);
       if (event.authorityEpoch === session.gateway.identity.authorityEpoch && turn?.status === 'streaming'
@@ -1267,8 +1388,24 @@ export class CanonicalConnector {
         session.cursor = cursor;
         return;
       }
-    } else if (projection && 'admissionId' in projection && projection.admissionId) {
-      const admissionId = projection.admissionId;
+    } else if (projection?.type === 'message.complete' && !projection.admissionId
+      && !(projection.submissionId && this.spool.activeTurns(binding.topicId).some((turn) => turn.submissionId === projection.submissionId))) {
+      const active = this.spool.activeTurns(binding.topicId).filter((turn) => turn.status === 'streaming' || turn.status === 'queued');
+      if (projection.outcome === 'failed' && projection.error) {
+        for (const turn of active) session.errors.set(turn.admissionId, projection.error);
+      }
+      if (!session.resuming && active.length) {
+        void this.#scheduleReconcile(session, active, {
+          error: projection.error, explicitError: projection.outcome === 'failed',
+        });
+      }
+    } else if (projection && 'admissionId' in projection && (projection.admissionId
+      || (projection.type === 'message.complete' && projection.submissionId))) {
+      const matched = !projection.admissionId && projection.type === 'message.complete' && projection.submissionId
+        ? this.spool.activeTurns(binding.topicId).find((turn) => turn.submissionId === projection.submissionId)
+        : undefined;
+      const admissionId = projection.admissionId ?? matched?.admissionId;
+      if (admissionId) {
       const existing = this.spool.turn(binding.topicId, admissionId);
       const statusUpdate = projection.type === 'status.update' || projection.type === 'agent.step';
       const applied = existing?.replyStatus?.cursor;
@@ -1293,6 +1430,7 @@ export class CanonicalConnector {
       let status: Turn['status'] = 'streaming';
       let publishMessage = false;
       let submissionId = existing?.submissionId ?? null;
+      let turnError: string | undefined;
       if (projection.type !== 'message.start' && projection.type !== 'reasoning.delta' && !statusUpdate) {
         const reasoning = session.reasoning.get(admissionId);
         if (reasoning) {
@@ -1341,15 +1479,23 @@ export class CanonicalConnector {
         if (!process?.some((step) => step.kind === 'reasoning')) {
           process = addProcessText(process, 'reasoning', projection.reasoning && redactProcessText(projection.reasoning));
         }
+        const capturedError = session.errors.get(admissionId);
+        if (status === 'final' || status === 'failed' || status === 'cancelled') session.errors.delete(admissionId);
+        if (status === 'failed') {
+          turnError = projection.error ?? capturedError ?? (text ? undefined : 'Hermes 报告执行失败');
+        } else if (status === 'unknown') {
+          turnError = projection.error ?? capturedError ?? 'Hermes 无法确认执行结果';
+        }
         publishMessage = true;
       }
       // 已结束的回复保留已确认的终态。
       if (projection.type !== 'reasoning.delta' && (!existing || !['final', 'failed', 'cancelled'].includes(existing.status))) {
         this.#setTurn(session, { topicId: binding.topicId, admissionId, submissionId, text, status, process, replyStatus,
           replyMessageId: existing?.replyMessageId },
-          key, publishMessage, cursor);
+          key, publishMessage, cursor, turnError);
         session.cursor = cursor;
         return;
+      }
       }
     }
     this.spool.record(binding.topicId, title ? [title] : [], session.reasoning.size ? undefined : cursor);
@@ -1370,7 +1516,7 @@ export class CanonicalConnector {
       });
   }
 
-  #setTurn(session: Session, turn: Turn, key: string[], publishMessage = false, cursor?: Cursor): void {
+  #setTurn(session: Session, turn: Turn, key: string[], publishMessage = false, cursor?: Cursor, error?: string): void {
     const receivingKey = JSON.stringify([turn.topicId, turn.admissionId]);
     if (this.#receiving.has(receivingKey)) return;
     if (turn.status === 'final' && this.receiveAttachments && hasReceivedAttachments(turn.text)) {
@@ -1384,10 +1530,10 @@ export class CanonicalConnector {
       }).finally(() => { this.#receiving.delete(receivingKey); });
       return;
     }
-    this.#recordTurn(session, turn, key, publishMessage, cursor);
+    this.#recordTurn(session, turn, key, publishMessage, cursor, error);
   }
 
-  #recordTurn(session: Session, turn: Turn, key: string[], publishMessage = false, cursor?: Cursor): void {
+  #recordTurn(session: Session, turn: Turn, key: string[], publishMessage = false, cursor?: Cursor, error?: string): void {
     if (!this.#currentSession(session) || this.spool.nativePending(session.binding.topicId).length) return;
     const topicId = session.binding.topicId;
     const eventId = (kind: string) => stableId([topicId, kind, ...key]);
@@ -1396,9 +1542,12 @@ export class CanonicalConnector {
     const message = publishMessage ? assistantMessage({ ...turn, text }, key) : undefined;
     if (message) frames.push(message);
     if (turn.submissionId) {
+      const detail = error && (turn.status === 'failed' || turn.status === 'unknown')
+        ? boundedText(redactProcessText(error).trim(), 1024).trim() : undefined;
       frames.push({
         type: 'submission', event_id: eventId(`submission-${turn.admissionId}`), topic_id: topicId,
         submission_id: turn.submissionId, status: turn.status,
+        ...(detail ? { error: detail } : {}),
       });
     }
     this.spool.record(topicId, frames.map((body) => ({ id: body.event_id, body: { ...body } })),

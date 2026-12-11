@@ -541,3 +541,34 @@ test("会话流首次同步失败后可以下拉重试", async () => {
   await refresh.onRefresh();
   assert.equal(refreshes, 1);
 });
+
+test("网络断开或会话已确认空闲时，过期 streaming 消息不再显示回复中与停止按钮", () => {
+  const streaming = [
+    { message_id: "u1", role: "user", submission_id: "s1", status: "streaming", text: "你好" },
+    { message_id: "a1", role: "assistant", submission_id: "s1", status: "streaming", text: "" },
+  ];
+  const findText = (tree, text) => find(tree, (node) => node.type === "Text" && node.props.children === text);
+
+  const offline = props();
+  offline.workspace.network = "offline";
+  offline.workspace.detail.messages = streaming;
+  const offlineTree = mount(offline).render();
+  assert.equal(findText(offlineTree, "回复中…"), undefined);
+  assert.equal(findText(offlineTree, "Hermes 正在回复…"), undefined);
+  assert.ok(findText(offlineTree, "网络已断开"));
+
+  const disconnected = props();
+  disconnected.workspace.connector_online = false;
+  disconnected.workspace.detail.messages = streaming;
+  const disconnectedTree = mount(disconnected).render();
+  assert.equal(findText(disconnectedTree, "回复中…"), undefined);
+  assert.ok(findText(disconnectedTree, "连接器已离线"));
+
+  const idle = props();
+  idle.workspace.activity = "idle";
+  idle.workspace.detail.messages = streaming;
+  const idleTree = mount(idle).render();
+  assert.equal(findText(idleTree, "回复中…"), undefined);
+  assert.equal(findText(idleTree, "Hermes 正在回复…"), undefined);
+  assert.equal(find(idleTree, (node) => node.props?.title === "停止回复"), undefined);
+});
