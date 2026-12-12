@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState, type ComponentRef, type React
 import { ActivityIndicator, Image, Keyboard, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from "react-native";
 import Animated from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { MAX_ATTACHMENTS, type AttachmentUpload, type Message, type NativeCommand, type Profile, type SessionStatus, type Skill, type Topic } from "@hermes-mobile/protocol";
+import { MAX_ATTACHMENTS, type AttachmentUpload, type NativeCommand, type Profile, type SessionStatus, type Skill, type Topic } from "@hermes-mobile/protocol";
 import type { Session } from "../auth/session";
 import type { Pending, useWorkspace } from "../sync/use-workspace";
 import { haptic } from "../ui/haptics";
@@ -30,12 +30,6 @@ export { ConversationTranscript };
 const touchSize = Platform.OS === "android" ? 48 : 44;
 const tokenCount = new Intl.NumberFormat("en-US");
 const profileReasoningLabel = "跟随配置档案";
-
-function quoteMessage(message: Message) {
-  const author = message.role === "user" ? "你" : "Hermes";
-  const lines = [message.text, ...(message.attachments ?? []).map((file) => "附件 · " + file.name)];
-  return "> " + author + "：" + lines.filter(Boolean).join("\n").replace(/\r\n?|\n/gu, "\n> ") + "\n\n";
-}
 
 function ConversationStatus({ status, contextPercent, reasoningLabel, battery, busyMark }: {
   status?: SessionStatus; contextPercent?: number; reasoningLabel: string; battery?: boolean; busyMark?: string;
@@ -515,7 +509,6 @@ export function Conversation({
     }} />;
 
   const transcriptProps: TranscriptProps = { id, topic, newProfileId, workspace, session, targetMessageId,
-    onQuote: canEdit ? (message) => onDraftChange(quoteMessage(message) + draft) : undefined,
     onEditPending: canEdit ? editPending : undefined,
     ref: attachTranscript, onOpenLink: openLink, onError: setError, onRecover: recoverStream, recovering };
   // eslint-disable-next-line react-hooks/refs -- The slot only forwards the callback ref to the transcript; it never reads it.

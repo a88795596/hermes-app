@@ -254,7 +254,6 @@ export type TranscriptProps = {
   infiniteHistory?: boolean;
   active?: boolean;
   ref?: Ref<TranscriptHandle>;
-  onQuote?: (message: Message) => void;
   onEditPending?: (item: Pending) => void;
   onOpenLink: (url: string) => void;
   onError: (error: string) => void;
@@ -312,7 +311,7 @@ function TranscriptCell({ item, style, children, onFocusCapture, onLayout }: Cel
 }
 
 export function ConversationTranscript({ id, topic, newProfileId, workspace, session, targetMessageId,
-  infiniteHistory = false, active = true, ref, onQuote, onEditPending, onOpenLink: openLink, onError: setError, onRecover: recoverStream, recovering }: TranscriptProps) {
+  infiniteHistory = false, active = true, ref, onEditPending, onOpenLink: openLink, onError: setError, onRecover: recoverStream, recovering }: TranscriptProps) {
   const { colors, styles, dark } = useTheme();
   const reduced = useReduceMotion();
   const { width } = useWindowDimensions();
@@ -650,12 +649,6 @@ export function ConversationTranscript({ id, topic, newProfileId, workspace, ses
           {caption && !pendingProgress ? (
             <Text style={[styles.caption, outgoing && chat.outgoingStatus]}>{caption}</Text>
           ) : null}
-          {(!!message.text || !!message.attachments?.length) && <Pressable accessibilityRole="button"
-            accessibilityLabel="引用消息" disabled={!active || !onQuote} hitSlop={6}
-            onPress={() => { haptic("selection"); onQuote?.(message); }}
-            style={({ pressed }) => [chat.quote, (pressed || !onQuote) && styles.faded]}>
-            <Text style={[styles.caption, { color: colors.accent }]}>引用</Text>
-          </Pressable>}
           {message.error && <Notice>{message.error}</Notice>}
         </View>
         {!!pendingProgress && <Text style={styles.caption}>{pendingProgress}</Text>}
@@ -821,7 +814,6 @@ const chat = StyleSheet.create({
   separator: { height: 12 },
   compactSeparator: { height: 3 },
   header: { gap: 12 },
-  quote: { minWidth: 44, minHeight: 24, alignItems: "center", justifyContent: "center" },
   jump: { position: "absolute", bottom: 12, alignSelf: "center", borderRadius: touchSize / 2,
     height: touchSize, width: touchSize, alignItems: "center", justifyContent: "center", borderWidth: 1 },
   historyHeader: { alignItems: "center" },

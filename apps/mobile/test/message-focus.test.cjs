@@ -647,15 +647,15 @@ test("澄清卡片滚出虚拟窗口再返回时保留答复，重试沿用编�
   assert.deepEqual(submissions, [["submission-1", "保留答复"], ["submission-1", "保留答复"]]);
 });
 
-test("引用将每一行和附件名作为引用文字，原草稿和附件不丢失", () => {
-  const input = props({ draft: "请核对这段话", attachments: [{ name: "原附件", mime: "text/plain" }],
-    onAttachmentsChange: () => assert.fail("引用不改变附件") });
-  input.workspace.detail.messages = [{ ...reply("one"), text: "/branch\r\n第二行", attachments: [{ name: "报告.pdf" }] }];
-  const drafts = [];
-  input.onDraftChange = (text) => drafts.push(text);
+test("消息列表不再显示引用按钮", () => {
+  const input = props({ draft: "草稿" });
+  input.workspace.detail.messages = [
+    { message_id: "user-1", role: "user", status: "final", text: "你好" },
+    { ...reply("one"), text: "回复内容", attachments: [{ name: "报告.pdf" }] },
+  ];
   const app = mount(input);
-  find(app.render(), (node) => node.props.accessibilityLabel === "引用消息").props.onPress();
-  assert.deepEqual(drafts, ["> Hermes：/branch\n> 第二行\n> 附件 · 报告.pdf\n\n请核对这段话"]);
+  const tree = app.render();
+  assert.equal(find(tree, (node) => node.props.accessibilityLabel === "引用消息" || node.props.children === "引用"), undefined);
 });
 
 test("工具栏导出 Markdown 按需读取完整话题，离线缺页时标明范围并保留草稿", async () => {
