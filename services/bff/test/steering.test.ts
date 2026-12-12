@@ -65,7 +65,7 @@ async function setup(t: TestContext) {
       return { rows, rowCount: rows.length };
     },
   };
-  const store = { ...db, transaction: (fn: (value: typeof db) => unknown) => fn(db) } as unknown as Store;
+  const store = { ...db, snapshot: (fn: (value: typeof db) => unknown) => fn(db), transaction: (fn: (value: typeof db) => unknown) => fn(db) } as unknown as Store;
   const app = Fastify();
   app.register(websocket);
   app.register(async (api) => registerPersonalRoutes(api, store, {

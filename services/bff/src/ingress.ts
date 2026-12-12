@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { Command, CommandResult, ConnectorEvent, Control, DeliveryFrame, InboxDelivery, InboxItem, Message } from "@hermes-mobile/protocol";
 import { compressionCommand, inboxTitle, isNativePromptCommand, nativePromptArgument } from "@hermes-mobile/protocol";
 import type { PoolClient } from "pg";
+import { messageDigest } from "./event-receipt.js";
 import { contextCommand, isMoaTurn, submit, touchTopic } from "./mutations.js";
 import { profileId, topicRow } from "./projections.js";
 import { queueInboxPush, queueTurnPush } from "./push.js";
@@ -33,7 +34,7 @@ async function applySubmission(db: PoolClient, topicId: string, id: string, stat
     await db.query(
       `UPDATE messages SET data = jsonb_set(
          CASE
-           WHEN data ? 'reply_status' AND (data->'reply_status' - 'progress') = '{}'::jsonb THEN data - 'reply_status'
+           WHEN data ? 'reply_status' AND ((data->'reply_status') - 'progress') = '{}'::jsonb THEN data - 'reply_status'
            WHEN data ? 'reply_status' THEN jsonb_set(data, '{reply_status}', (data->'reply_status') - 'progress')
            ELSE data
          END,
@@ -225,12 +226,17 @@ export async function applyResult(db: PoolClient, frame: CommandResult, refs: Se
 }
 
 async function recordEvent(db: PoolClient, kind: string, id: string, payload: object) {
+  const receipt = kind === "event" && "type" in payload && payload.type === "message"
+    ? messageDigest("$3::jsonb") : "$3::jsonb";
   const inserted = await db.query(
-    "INSERT INTO connector_ingest (kind, id, payload) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", [kind, id, payload],
+    `INSERT INTO connector_ingest (kind, id, payload) VALUES ($1, $2, ${receipt}) ON CONFLICT DO NOTHING`, [kind, id, payload],
   );
   if (inserted.rowCount) return true;
-  const { rows } = await db.query("SELECT payload FROM connector_ingest WHERE kind = $1 AND id = $2", [kind, id]);
-  if (!isDeepStrictEqual(rows[0]?.payload, payload)) {
+  const { rows } = await db.query<{ matches: boolean }>(
+    `SELECT payload = $3::jsonb OR payload = ${receipt} AS matches FROM connector_ingest WHERE kind = $1 AND id = $2`,
+    [kind, id, payload],
+  );
+  if (!rows[0]?.matches) {
     conflict(kind === "delivery" ? "同一个投递 ID 对应不同的数据。" : "不同的事件数据使用了同一个连接器事件 ID。");
   }
   return false;
@@ -240,18 +246,18 @@ export async function applyEvent(db: PoolClient, frame: ConnectorEvent, refs: Se
   const topic = await topicRow(db, frame.topic_id, refs);
   if (topic.status !== "ready" || sessions.get(topic.id) !== topic.session_id) invalid("连接器未绑定此话题对应的会话。");
   if (frame.type === "topic_title" && frame.session_id !== topic.session_id) invalid("标题事件的 Hermes 会话不匹配。");
-  if (!await recordEvent(db, "event", frame.event_id, frame)) return;
+  if (!await recordEvent(db, "event", frame.event_id, frame)) return false;
 
   if (frame.type === "topic_title") {
-    await db.query("UPDATE topics SET title = $2 WHERE id = $1 AND auto_title AND title IS DISTINCT FROM $2",
+    const updated = await db.query("UPDATE topics SET title = $2 WHERE id = $1 AND auto_title AND title IS DISTINCT FROM $2",
       [topic.id, frame.title]);
-    return;
+    return !!updated.rowCount;
   }
   if (frame.type === "submission") {
     if (await applySubmission(db, topic.id, frame.submission_id, frame.status, frame.error)) {
       await queueTurnPush(db, frame.submission_id);
     }
-    return;
+    return true;
   }
   if (frame.type === "message") {
     if (frame.submission_id) {
@@ -264,7 +270,7 @@ export async function applyEvent(db: PoolClient, frame: ConnectorEvent, refs: Se
       (frame.submission_id && existing.data.submission_id && frame.submission_id !== existing.data.submission_id))) {
       conflict("该消息 ID 已用于其他记录。");
     }
-    if (existing?.data.status === "final" && frame.status === "streaming") return;
+    if (existing?.data.status === "final" && frame.status === "streaming") return false;
     const submissionId = frame.submission_id ?? existing?.data.submission_id;
     const process = frame.process ?? existing?.data.process;
     const attachments = frame.attachments ?? existing?.data.attachments;
@@ -282,7 +288,7 @@ export async function applyEvent(db: PoolClient, frame: ConnectorEvent, refs: Se
     const { rows } = await db.query<{ topic_id: string; data: Control }>("SELECT topic_id, data FROM controls WHERE id = $1", [frame.control_id]);
     const existing = rows[0];
     if (existing && (existing.topic_id !== topic.id || existing.data.kind !== frame.kind)) conflict("该交互请求 ID 已用于其他记录。");
-    if (existing?.data.status === "closed" || (existing && existing.data.status !== "pending" && frame.status === "pending")) return;
+    if (existing?.data.status === "closed" || (existing && existing.data.status !== "pending" && frame.status === "pending")) return false;
     const submissionId = existing?.data.submission_id ?? frame.submission_id;
     if (submissionId && !existing?.data.submission_id) {
       const { rowCount } = await db.query("SELECT id FROM submissions WHERE id = $1 AND topic_id = $2", [submissionId, topic.id]);
@@ -303,6 +309,7 @@ export async function applyEvent(db: PoolClient, frame: ConnectorEvent, refs: Se
       [control.control_id, topic.id, control]);
   }
   await touchTopic(db, topic.id);
+  return true;
 }
 
 export async function applyDelivery(db: PoolClient, frame: DeliveryFrame, refs: Set<string>) {

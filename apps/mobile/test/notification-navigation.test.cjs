@@ -39,7 +39,8 @@ async function mount({ ready = true, canDismiss = true, initial, streamId,
   const router = { canDismiss: () => canDismiss, dismissAll: () => routes.push("dismiss"),
     dismissTo: (route) => routes.push(["dismissTo", route]), replace: (route) => routes.push(["replace", route]),
     push: (route) => routes.push(["push", route]) };
-  const workspace = { ready: true, network: "online", call, sessionEnded: false,
+  const workspace = { ready: true, draftItems: {}, draftAttachments: {},
+    readInboxItem: (id, signal) => call(`/inbox/${id}`, { signal }), network: "online", call, sessionEnded: false,
     readNotificationTopic: (id, signal) => call(`/topics/${id}`, { signal }),
     restoreNotificationStream: async ({ topic }) => !topic.archived && topic.topic_id === streamId };
   const alertApi = { alert: (...args) => alerts.push(args) };
@@ -139,7 +140,7 @@ test("从其他页面点击持续会话的完成通知，直接切换到该档�
 
 test("收件箱通知从服务端恢复所选消息，再进入详情", async (t) => {
   const item = { inbox_id: "inbox", profile_id: "work", text: "报告" };
-  const app = await mount({ call: async (path) => { assert.equal(path, "/inbox"); return [item]; } });
+  const app = await mount({ call: async (path) => { assert.equal(path, "/inbox/inbox"); return item; } });
   t.after(app.close);
   assert.equal(typeof app.open, "function");
   await app.open({ inbox_id: "inbox" });

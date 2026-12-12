@@ -15,7 +15,7 @@ function mount({ enabled = false, section = "topics", params = {}, profiles } = 
     section, profileId: "daily", session: {}, drafts: { stream: "未发送的草稿" }, draftAttachments: {},
     archiveInFlight: { current: false },
     workspace: {
-      infiniteFlow: enabled, ready: true, preferencesSaving: false, pending: [], network: "online", connector_online: true,
+      infiniteFlow: enabled, ready: true, preferencesSaving: false, pending: [], pinned: [], draftItems: {}, network: "online", connector_online: true,
       topics: [], inbox: [], unreadInboxIds: new Set(), profiles: profiles ?? [{ profile_id: "daily", label: "日常助手" }, { profile_id: "research", label: "研究助手" }],
       streamTopic: enabled ? { id: "stream", profileId: "daily" } : undefined,
       streamTopics: { daily: { id: "stream", profileId: "daily" }, research: { id: "research-stream", profileId: "research" } },
@@ -48,6 +48,8 @@ function mount({ enabled = false, section = "topics", params = {}, profiles } = 
     "react-native-reanimated": { default: { Text: "Animated.Text", View: "Animated.View" } },
     "react-native-safe-area-context": components("SafeAreaView"),
     "@hermes-mobile/protocol": { DEFAULT_TOPIC_TITLE: "新会话", topicTitlePreview: (value) => value },
+    "./directory-pages": components("InboxPage", "SearchPage", "ArchivePage"),
+    "./connection-details": components("CacheSettings", "HealthDetails"),
     "./chat/conversation": components("Conversation", "ConversationTranscript"),
     "./profiles/pager": components("ProfilePager"),
     "./chat/composer-menu": components("ComposerSheet", "PickerRow"),
@@ -71,6 +73,10 @@ function mount({ enabled = false, section = "topics", params = {}, profiles } = 
     "./updates": { currentUpdate: {} },
     "./workspace-context": { useWorkspaceContext: () => context },
   };
+  modules["./chat/topic-rows"] = {};
+  new Function("exports", "require", ts.transpileModule(readFileSync(require.resolve("../src/chat/topic-rows.ts"), "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS },
+  }).outputText)(modules["./chat/topic-rows"], (name) => modules[name.replace("../", "./")]);
   const exported = {};
   new Function("exports", "require", source)(exported, (name) => {
     assert.ok(name in modules, name); return modules[name];

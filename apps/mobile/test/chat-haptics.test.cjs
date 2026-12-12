@@ -1,19 +1,15 @@
 const assert = require("node:assert/strict");
-const { readFileSync } = require("node:fs");
+const { loadChat, renderTranscript } = require("./chat-renderer.cjs");
 const test = require("node:test");
-const ts = require("typescript");
 
 function mount(file, name, props, speech, reduceMotion = true, platform = "ios") {
   const values = [], effects = [], feedback = [], alerts = [];
   const dimensions = { width: 390, height: 844 };
   let cursor = 0;
   let requestSequence = 0;
-  const jsx = (type, props, key) => ["ConversationTranscript", "ConversationStatus"].includes(type?.name) ? { ...type(props), key } : ({ type, props, key });
-  const exported = {};
-  const source = ts.transpileModule(readFileSync(require.resolve(`../src/chat/${file}.tsx`), "utf8"), {
-    compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS },
-  }).outputText;
-  new Function("exports", "require", source)(exported, (dependency) => {
+  const jsx = (type, props, key) => type === "FlatList" && props.CellRendererComponent ? renderTranscript(props)
+    : ["ConversationTranscript", "ConversationStatus"].includes(type?.name) ? { ...type(props), key } : ({ type, props, key });
+  const exported = loadChat(file, (dependency) => {
     switch (dependency) {
       case "react/jsx-runtime": return { jsx, jsxs: jsx, Fragment: "Fragment" };
       case "react": return {
@@ -25,7 +21,7 @@ function mount(file, name, props, speech, reduceMotion = true, platform = "ios")
         useRef(current) { const index = cursor++; return values[index] ??= { current }; },
         useEffect(effect, deps) { const index = cursor++; if (!values[index] || !deps || deps.some((v, i) => v !== values[index][i])) effects.push(effect); values[index] = deps ?? []; },
         useImperativeHandle(ref, create) { if (typeof ref === "function") ref(create()); else if (ref) ref.current = create(); },
-        useCallback: (callback) => callback,
+        useCallback: (callback) => callback, useMemo: (make) => make(),
         useEffectEvent: (callback) => callback,
       };
       case "react-native": return {
@@ -790,7 +786,7 @@ test("录音中发送等待最后转写，快速重复点击只提交一份完�
   await flush();
   assert.equal(queued.length, 1);
   assert.equal(queued[0].text, "已有草稿 识别到最后一句");
-  assert.deepEqual(drafts, [""]);
+  assert.deepEqual(drafts, [], "草稿由队列按版本清理");
 });
 
 test("尚无实时文字时也能发送来结束录音，空结果或会话失效不会提交或清空草稿", async () => {
@@ -803,7 +799,7 @@ test("尚无实时文字时也能发送来结束录音，空结果或会话失�
     send.props.onPress();
     await flush();
     assert.deepEqual(queued.map((item) => item.text), final ? [final] : []);
-    assert.deepEqual(drafts, final ? [""] : []);
+    assert.deepEqual(drafts, [], "会话不在异步入队后覆盖草稿");
   }
 });
 
@@ -827,7 +823,7 @@ test("发送使用最终语音文本识别 model 命令，排队失败保留草�
 
 test("其他页面刷新不会启动会话详情的下拉刷新控件", () => {
   const screen = conversation(async () => {}, "", { workspace: { refreshing: true } });
-  const control = find(screen.render(), (node) => node.type === "ScrollView").props.refreshControl;
+  const control = findList(screen.render()).props.refreshControl;
   assert.equal(control.props.refreshing, false);
 });
 
@@ -837,7 +833,7 @@ test("详情自己的下拉刷新等待请求结束，成功和失败都会收�
     const pending = new Promise((resolve, reject) => { finish = () => fails ? reject(new Error("刷新失败")) : resolve(); });
     void pending.catch(() => {});
     const screen = conversation(async () => {}, "", { workspace: { refreshing: false, refresh: () => pending } });
-    const control = () => find(screen.render(), (node) => node.type === "ScrollView").props.refreshControl;
+    const control = () => findList(screen.render()).props.refreshControl;
     const result = control().props.onRefresh();
     try {
       assert.equal(control().props.refreshing, true, "请求未结束时保持本页刷新指示器");
@@ -869,7 +865,7 @@ test("执行中与空闲时始终使用同一个发送入口，不由前端选�
     assert.equal(queued.length, 1);
     assert.deepEqual(Object.keys(queued[0]).sort(), ["created_at", "submission_id", "text", "topic_id"]);
     assert.equal(queued[0].text, "加上预算");
-    assert.deepEqual(drafts, [""]);
+    assert.deepEqual(drafts, [], "草稿由队列按版本清理");
     assert.deepEqual(screen.feedback, ["medium"]);
   }
 });
@@ -1221,5 +1217,69 @@ test("Nous 登录命令依据当前连接能力打开对应 profile 的登录页
     findSend(screen.render()).props.onPress(); await flush();
     assert.equal(find(screen.render(), (node) => node.type === "NousLogin")?.props.profileId, supported ? "work" : undefined);
     if (!supported) assert.match(find(screen.render(), (node) => node.type === "Notice").props.children, /未提供/);
+  }
+});
+
+test("入队完成后不再覆盖异步写入期间的新文字和附件", async () => {
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  const screen = conversation(() => pending, "已发送的内容", {
+    attachments: [{ name: "原文件", mime: "text/plain" }], workspace: { attachments_supported: true },
+    onDraftChange: () => assert.fail("不得覆盖新草稿"),
+    onAttachmentsChange: () => assert.fail("不得清空新附件"),
+  });
+  findSend(screen.render()).props.onPress();
+  await flush();
+  const tree = screen.render({ draft: "新文字", attachments: [{ name: "新文件", mime: "text/plain" }] });
+  assert.equal(find(tree, (node) => node.props.accessibilityLabel === "消息").props.editable, false);
+  finish();
+  await flush();
+  assert.equal(find(screen.render(), (node) => node.props.accessibilityLabel === "消息").props.value, "新文字");
+});
+
+test("编辑后重发先确认替换草稿，恢复原文和附件，不自动提交", async () => {
+  const item = { submission_id: "bad", topic_id: "topic", text: "文件", error: "文件过大",
+    attachments: [{ name: "图.png", mime: "image/png", size: 2, data_base64: "YWI=" }] };
+  for (const hasDraft of [false, true]) {
+    const restored = [];
+    const screen = conversation(() => assert.fail("恢复时不自动提交"), "", {
+      attachments: hasDraft ? [{ name: "手稿", mime: "text/plain" }] : [],
+      workspace: { pending: [item], editPending: async (value) => restored.push(value) },
+    });
+    const edit = () => find(screen.render(), (node) => node.props.title === "编辑后重发").props.onPress();
+    edit();
+    if (hasDraft) {
+      assert.equal(screen.alerts[0].title, "替换当前草稿？");
+      assert.deepEqual(restored, []);
+      const restore = screen.alerts[0].buttons.find((button) => button.text === "替换").onPress;
+      restore();
+      restore();
+    } else assert.deepEqual(screen.alerts, []);
+    await flush();
+    assert.deepEqual(restored, [item]);
+  }
+});
+
+test("创建分支查询当前会话的命令能力，仅调用支持的原生 branch，保留原有草稿", async () => {
+  for (const supported of [false, true]) {
+    const calls = [];
+    const screen = conversation(() => assert.fail("原生命令不入队"), "原草稿", {
+      onOpenTopic() {}, onDraftChange: () => assert.fail("原草稿应保留"),
+      workspace: { native_commands_supported: true, call: async (url) => {
+        calls.push(url); return [{ name: "branch", aliases: ["fork"], supported }];
+      } },
+    });
+    const button = find(screen.render(), (node) => node.props.title === "创建分支");
+    button.props.onPress();
+    button.props.onPress();
+    await flush();
+    assert.deepEqual(calls, ["/topics/topic/commands"]);
+    const tree = screen.render();
+    const sheet = find(tree, (node) => node.type === "NativeCommandSheet");
+    if (supported) assert.equal(sheet.props.command, "/branch");
+    else {
+      assert.equal(sheet, undefined);
+      assert.ok(find(tree, (node) => node.props.children === "当前 Hermes 会话不支持创建分支。"));
+    }
   }
 });

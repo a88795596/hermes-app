@@ -22,6 +22,12 @@
 - [个人版已实现的通信协议](docs/superpowers/plans/2026-11-13-personal-mvp-wire.md)
 - [工程设计规格书 v2](docs/reference/hermes-expo-engineering-spec-v2.md)
 
+## 升级与验收
+
+- 在仓库根目录运行 `pnpm release:check`，用 Docker 临时启动隔离的 PostgreSQL 16，运行类型检查、移动端 lint、工作区测试和 Python 插件测试。该命令只做检查。
+- 升级前备份 BFF 数据库。先升级 BFF，再更新 Connector 和 App。新版为新消息帧保留摘要，旧版 BFF 回退需要匹配的数据库备份。历史回执默认原样保留。参见[发布检查和存储维护](docs/operations.md)。
+- 会话首屏读取最近 40 条，向上滚动可继续查看。搜索支持会话标题、归档标题和消息正文。收件箱按页显示，支持仅看未读和按档案全部已读。原生 App 的草稿、附件草稿、置顶和已读状态随配对保存在本机。可在设置中查看连接状态和清理可恢复缓存。
+
 ## App 更新命令
 
 在仓库根目录使用以下三个入口。pnpm 会自动使用项目指定的 Node 24.22.1，首次运行需要下载运行时。
@@ -66,12 +72,12 @@ BFF 和连接器在同一个容器运行，PostgreSQL 由 Compose 单独启动�
 
    编辑仓库根目录的 `.env`，将上一步的 Webapp 令牌填入 `HERMES_DASHBOARD_SESSION_TOKEN` 的单引号内。`APP_PAIRING_TOKEN` 用于手机配对。`CONNECTOR_TOKEN` 省略时由容器在启动时随机生成，并同时传给 BFF 和连接器。
 
-3. 构建并启动。BFF 默认监听 `127.0.0.1:4317`。健康检查通过后，应用日志应显示「Hermes 连接器已连接 BFF」。
+3. 构建并启动。BFF 默认监听 `127.0.0.1:4317`。容器通过 `/ready` 验证数据库已就绪。`/health` 可单独检查进程存活。连接器上线后，应用日志应显示「Hermes 连接器已连接 BFF」。
 
    ```sh
    docker compose up -d --build --wait
    docker compose logs --tail=50 app
-   curl -fsS http://127.0.0.1:4317/health
+   curl -fsS http://127.0.0.1:4317/ready
    ```
 
 4. 在移动端填写 BFF 地址和 `APP_PAIRING_TOKEN`，然后新建话题验证 Hermes 连接。本机 iOS 模拟器使用 `http://127.0.0.1:4317`，Android 模拟器使用 `http://10.0.2.2:4317`。真机使用宿主机上的 HTTPS 反向代理，将 HTTPS 和 WebSocket 请求转发至 `127.0.0.1:4317`。代理须允许至少 9 MiB 的请求体，管理请求的响应超时至少设为 60 秒。

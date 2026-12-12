@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
+import { on, once } from 'node:events';
+import { createServer } from 'node:http';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -46,6 +47,7 @@ test('生产 WebSocket 入口并行处理不同话题，同话题命令和同档
   let creates = 0;
   server.on('connection', (peer, req) => {
     if (req.url !== '/api/ws') {
+      assert.equal(req.headers['x-hermes-mobile-watch-receipts'], '1');
       onConnected(peer);
       peer.on('message', raw => {
         const result = JSON.parse(String(raw));
@@ -101,6 +103,9 @@ test('生产 WebSocket 入口并行处理不同话题，同话题命令和同档
       session_id: topicId, profile_ref: 'default', body: { command: text } }));
     return id;
   };
+  const watch = randomUUID();
+  bridge.send(JSON.stringify({ type: 'command', kind: 'watch', topic_id: topics[0], command_id: watch,
+    session_id: topics[0], profile_ref: 'default', body: {} }));
   const createA = create(), createB = create();
   const compress = command(topics[0], '/compress --preview');
   const queued = command(topics[0], '/version'), other = command(topics[1], '/version');
@@ -116,6 +121,7 @@ test('生产 WebSocket 入口并行处理不同话题，同话题命令和同档
     session_id: topics[0], profile_ref: 'default' }));
   await until(() => queryResults.get(menu) === 'commands' && results.get(read)?.status === 'ok');
   assert.equal(creates, 1);
+  assert.deepEqual(results.get(watch), { type: 'command_result', command_id: watch, status: 'ok' });
   await until(() => results.get(queued)?.status === 'ok');
   releaseCreate!();
   releaseCompress!();
@@ -126,6 +132,67 @@ test('生产 WebSocket 入口并行处理不同话题，同话题命令和同档
   child.kill('SIGTERM');
   assert.deepEqual(await exited, [0, null]);
   const recovered = new Spool(dbPath);
-  try { assert.equal(recovered.nativePending(topics[0])[0]?.commandId, interrupted); }
+  try {
+    assert.equal(recovered.command(watch), undefined);
+    assert.equal(recovered.nativePending(topics[0])[0]?.commandId, interrupted);
+  }
   finally { recovered.close(); }
+});
+
+test('旧版 HTTP 会话的慢订阅不会阻止另一话题恢复', { timeout: 10_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'hermes-http-watch-'));
+  const path = join(dir, 'spool.sqlite');
+  const spool = new Spool(path);
+  const topics = ['mobile_slow', 'mobile_fast'].map(sessionId => {
+    const topicId = randomUUID();
+    spool.begin(topicId, 'created');
+    spool.finish(topicId, {}, { topicId, sessionId, profileRef: 'default', profileId: 'default' });
+    spool.ack(topicId);
+    return { type: 'command', kind: 'watch', topic_id: topicId, session_id: sessionId,
+      profile_ref: 'default', command_id: randomUUID(), body: {} };
+  });
+  spool.close();
+  let release: (() => void) | undefined;
+  const api = createServer((req, res) => {
+    const id = req.url?.split('/').at(-1);
+    const finish = () => res.end(JSON.stringify({ session: { id } }));
+    if (id === 'mobile_slow') release = finish;
+    else finish();
+  });
+  const server = new WebSocketServer({ server: api });
+  api.listen(0, '127.0.0.1');
+  await once(api, 'listening');
+  const address = api.address();
+  assert.ok(address && typeof address !== 'string');
+  const origin = 'http://127.0.0.1:' + address.port;
+  const child = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
+    cwd: new URL('../', import.meta.url), stdio: 'ignore',
+    env: { PATH: process.env.PATH, BFF_URL: origin, CONNECTOR_TOKEN: 'test', CONNECTOR_DB_PATH: path,
+      HERMES_API_URL: origin, HERMES_API_KEY: 'test' },
+  });
+  const exited = once(child, 'exit');
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited;
+    for (const socket of server.clients) socket.terminate();
+    server.close();
+    api.closeAllConnections();
+    api.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const [bridge] = await once(server, 'connection', { signal: t.signal });
+  const replies = on(bridge, 'message', { signal: t.signal });
+  const nextId = async () => {
+    const reply = await replies.next();
+    assert.ok(!reply.done);
+    return JSON.parse(reply.value[0].toString()).command_id;
+  };
+  bridge.send(JSON.stringify(topics[0]));
+  while (!release) await delay(10, undefined, { signal: t.signal });
+  bridge.send(JSON.stringify(topics[1]));
+  assert.equal(await nextId(), topics[1].command_id);
+  release();
+  assert.equal(await nextId(), topics[0].command_id);
+  child.kill('SIGTERM');
+  assert.deepEqual(await exited, [0, null]);
 });

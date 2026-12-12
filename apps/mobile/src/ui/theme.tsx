@@ -42,6 +42,8 @@ const night: typeof light = {
 
 const symbols = {
   topics: ["bubble.left.and.bubble.right", "forum"],
+  pin: ["pin", "keep"],
+  pinned: ["pin.fill", "keep"],
   inbox: ["tray", "inbox"],
   archive: ["archivebox", "archive"],
   settings: ["gearshape", "settings"],

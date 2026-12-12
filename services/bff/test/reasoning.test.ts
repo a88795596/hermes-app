@@ -33,7 +33,7 @@ test("思考强度只在连接器确认后投影到已配对设备的话题", { 
       return { rows: [], rowCount: 0 };
     },
   };
-  const store = { ...db, transaction: (fn: (value: typeof db) => unknown) => fn(db) } as unknown as Store;
+  const store = { ...db, snapshot: (fn: (value: typeof db) => unknown) => fn(db), transaction: (fn: (value: typeof db) => unknown) => fn(db) } as unknown as Store;
   const app = Fastify();
   app.register(websocket);
   app.register(async (api) => registerPersonalRoutes(api, store, {

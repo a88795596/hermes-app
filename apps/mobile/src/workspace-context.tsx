@@ -1,9 +1,9 @@
 import { useGlobalSearchParams, useRootNavigationState, useRouter } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { ActivityIndicator, View } from "react-native";
+import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import type { AttachmentUpload, InboxItem } from "@hermes-mobile/protocol";
+import type { InboxItem, Topic } from "@hermes-mobile/protocol";
 import { Pairing } from "./auth/pairing";
 import { loadSession, saveSession, type Session } from "./auth/session";
 import { enablePushNotifications, observeNotificationOpens, pushAvailable } from "./notifications";
@@ -35,8 +35,8 @@ function useSignedInWorkspace(session: Session, onSignOut: () => Promise<void>) 
   }, [skin]);
   const [inboxProfileId, setInboxProfileId] = useState<string>();
   const [inboxItem, setInboxItem] = useState<InboxItem>();
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const [draftAttachments, setDraftAttachments] = useState<Record<string, AttachmentUpload[]>>({});
+  const drafts = Object.fromEntries(Object.values(workspace.draftItems).map((row) => [row.topic_id, row.text]));
+  const { draftAttachments } = workspace;
   const [signingOut, setSigningOut] = useState(false);
   const [push, setPush] = useState<"idle" | "enabling" | "enabled">("idle");
   const [error, setError] = useState<string>();
@@ -44,7 +44,7 @@ function useSignedInWorkspace(session: Session, onSignOut: () => Promise<void>) 
   const [archiving, setArchiving] = useState(false);
   return {
     session, onSignOut, workspace, section, setSection, profileId, setProfileId, inboxProfileId, setInboxProfileId,
-    inboxItem, setInboxItem, drafts, setDrafts, draftAttachments, setDraftAttachments,
+    inboxItem, setInboxItem, drafts, draftAttachments,
     signingOut, setSigningOut, push, setPush, error, setError, archiveInFlight, archiving, setArchiving,
     openingNotification, setNotificationRoute,
   };
@@ -60,7 +60,7 @@ function SignedInWorkspace({ session, onSignOut, children }: {
   const rootKey = useRootNavigationState()?.key;
   const navigationInitialized = useRef(false);
   const value = useSignedInWorkspace(session, onSignOut);
-  const { workspace: { ready, call, readNotificationTopic, restoreNotificationStream, network, sessionEnded },
+  const { workspace: { ready, readInboxItem, readNotificationTopic, restoreNotificationStream, network, sessionEnded },
     setSection, setProfileId, setInboxItem, setInboxProfileId, setError, setPush, setNotificationRoute } = value;
 
   useEffect(() => {
@@ -83,7 +83,7 @@ function SignedInWorkspace({ session, onSignOut, children }: {
         if (active && intent === latest) throw failure;
       };
       if ("topic_id" in target) {
-        const detail = await readNotificationTopic(target.topic_id, controller.signal).catch(requestFailed);
+        const detail = await readNotificationTopic(target.topic_id, controller.signal, target.message_id).catch(requestFailed);
         if (!detail || !active || intent !== latest) return;
         if (detail.topic.topic_id !== target.topic_id || !detail.messages.some((message) => message.message_id === target.message_id)) {
           throw new Error("找不到通知对应的消息。");
@@ -105,10 +105,8 @@ function SignedInWorkspace({ session, onSignOut, children }: {
           else router.push(route);
         }
       } else {
-        const items = await call<InboxItem[]>("/inbox", { signal: controller.signal }).catch(requestFailed);
-        if (!items || !active || intent !== latest) return;
-        const item = items.find((entry) => entry.inbox_id === target.inbox_id);
-        if (!item) throw new Error("找不到通知对应的收件箱消息。");
+        const item = await readInboxItem(target.inbox_id, controller.signal).catch(requestFailed);
+        if (!item || !active || intent !== latest) return;
         setSection("inbox");
         setInboxProfileId(item.profile_id);
         setInboxItem(item);
@@ -128,9 +126,36 @@ function SignedInWorkspace({ session, onSignOut, children }: {
     });
     navigationInitialized.current = true;
     return () => { active = false; controller.abort(); stop(); };
-  }, [alert, call, readNotificationTopic, restoreNotificationStream, rootKey, ready, router, sessionEnded, setNotificationRoute,
+  }, [alert, readInboxItem, readNotificationTopic, restoreNotificationStream, rootKey, ready, router, sessionEnded, setNotificationRoute,
     setError, setInboxItem, setInboxProfileId, setProfileId, setSection]);
-  return <WorkspaceContext value={value}>{children}</WorkspaceContext>;
+  const { completion, dismissCompletion } = value.workspace;
+  return <WorkspaceContext value={value}>
+    {children}
+    {completion && value.push !== "enabled" && !value.openingNotification && (
+      <CompletionNotice topic={completion} dismiss={dismissCompletion} />
+    )}
+  </WorkspaceContext>;
+}
+
+// Expo already displays a foreground banner when notifications are enabled.
+function CompletionNotice({ topic, dismiss }: { topic: Topic; dismiss: () => void }) {
+  const { colors, styles } = useTheme();
+  const router = useRouter();
+  useEffect(() => {
+    const timer = setTimeout(dismiss, 4500);
+    return () => clearTimeout(timer);
+  }, [dismiss, topic]);
+  return <SafeAreaView edges={["top"]} pointerEvents="box-none"
+    style={{ position: "absolute", top: 0, left: 16, right: 16, alignItems: "center" }}>
+    <Pressable accessibilityRole="button" accessibilityLiveRegion="polite"
+      style={{ backgroundColor: colors.tint, paddingVertical: 12, paddingHorizontal: 18, borderRadius: 24 }}
+      onPress={() => {
+        dismiss();
+        router.push({ pathname: "/[page]", params: { page: "conversation", topicId: topic.topic_id } });
+      }}>
+      <Text numberOfLines={1} style={styles.heading}>已完成 · {topic.title}</Text>
+    </Pressable>
+  </SafeAreaView>;
 }
 
 export function useWorkspaceContext() {

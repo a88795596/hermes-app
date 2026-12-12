@@ -43,7 +43,7 @@ async function harness(t: TestContext, capability?: boolean) {
       return { rows: [], rowCount: 0 };
     },
   };
-  const store = { ...db, transaction: (fn: (value: typeof db) => unknown) => fn(db) } as unknown as Store;
+  const store = { ...db, snapshot: (fn: (value: typeof db) => unknown) => fn(db), transaction: (fn: (value: typeof db) => unknown) => fn(db) } as unknown as Store;
   const app = Fastify();
   await app.register(websocket);
   app.register(async (api) => registerPersonalRoutes(api, store, {

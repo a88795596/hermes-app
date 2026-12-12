@@ -13,6 +13,9 @@ const selectionExports = {};
 new Function("exports", compile("../src/profiles/selection.ts"))(selectionExports);
 const textExports = {};
 new Function("exports", compile("../src/ui/text.ts"))(textExports);
+const topicRows = {};
+new Function("exports", "require", compile("../src/chat/topic-rows.ts"))(topicRows,
+  (name) => name === "../ui/text" ? textExports : require(name));
 const flush = () => new Promise(setImmediate);
 const ManagementScreen = Symbol("ManagementScreen");
 
@@ -26,7 +29,7 @@ function mountWorkspace({ update, message, downloaded = false, reloadError, para
     setProfileId: (value) => { state.profileId = value; }, setError() {},
     ...context,
     workspace: {
-      profiles: [{ profile_id: "default", label: "默认" }], topics: [], pending: [], unreadInboxIds: new Set(), ready: true, network: "online",
+      profiles: [{ profile_id: "default", label: "默认" }], topics: [], pending: [], pinned: [], draftItems: {}, unreadInboxIds: new Set(), ready: true, network: "online",
       ...context.workspace,
     },
   };
@@ -68,6 +71,7 @@ function mountWorkspace({ update, message, downloaded = false, reloadError, para
       case "./profiles/pager": return { ProfilePager: "ProfilePager" };
       case "./workspace-context": return { useWorkspaceContext: () => state };
       case "./chat/composer-menu": return { ComposerSheet: "ComposerSheet", PickerRow: "PickerRow" };
+      case "./chat/topic-rows": return topicRows;
       case "./chat/topic-list": return { TopicList: "TopicList" };
       case "./chat/assistant-stream-border": return { AssistantStreamBorder: "AssistantStreamBorder" };
       case "./updates": return {
@@ -87,6 +91,8 @@ function mountWorkspace({ update, message, downloaded = false, reloadError, para
       };
       case "expo-crypto": return { randomUUID: () => "new-topic" };
       case "@hermes-mobile/protocol":
+      case "./directory-pages":
+      case "./connection-details":
       case "./chat/conversation":
       case "./inbox/inbox":
       case "./manage/shared": return { Group: "Group", Row: "Row" };
@@ -607,4 +613,22 @@ test("配置档案列表下拉刷新后向头像组件传入服务端的新版�
   await findNode(screen.render(), (node) => node.type === "ScrollView").props.refreshControl.props.onRefresh();
   assert.equal(refreshes, 1);
   assert.equal(settings().props.profiles[0].avatar_url, "/mobile/v1/profiles/first/avatar?v=two");
+});
+
+test("会话列表按置顶顺序排列，保留本地草稿并排除归档和其他档案", () => {
+  const profile = { profile_id: "default" };
+  const ready = { ...profile, status: "ready", activity: "completed" };
+  const rows = topicRows.topicRows({
+    topics: [{ ...ready, topic_id: "a", title: "会话 A" }, { ...ready, topic_id: "b", title: "会话 B", activity: "waiting" }],
+    pinned: ["b", "draft"], profiles: [profile], archived_ids: ["archive"],
+    draftItems: {
+      a: { topic_id: "a", text: "未发" },
+      local: { ...profile, topic_id: "draft", text: "本地会话" },
+      other: { profile_id: "other", topic_id: "other", text: "其他档案" },
+      archive: { ...profile, topic_id: "archive", text: "已归档" },
+    },
+  }, new Map(), profile, false);
+  assert.deepEqual(rows.map((row) => [row.id, row.status, row.pinned]), [
+    ["b", "等待回应", true], ["draft", "草稿", true], ["a", "草稿", false],
+  ]);
 });

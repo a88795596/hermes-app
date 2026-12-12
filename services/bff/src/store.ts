@@ -4,6 +4,23 @@ import type { PoolClient } from "pg";
 export function openStore(connectionString: string) {
   const pool = new pg.Pool({ connectionString, connectionTimeoutMillis: 5_000 });
 
+  async function transaction<T>(run: (client: PoolClient) => Promise<T>, readOnly: boolean) {
+    const client = await pool.connect();
+    try {
+      await client.query(readOnly ? "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" : "BEGIN");
+      // 单账户写入串行化。读取在同一份 MVCC 快照上完成，不参与写锁竞争。
+      if (!readOnly) await client.query("SELECT pg_advisory_xact_lock(41831011)");
+      const result = await run(client);
+      await client.query("COMMIT");
+      return result;
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   return {
     query: pool.query.bind(pool),
     onError: (handle: (error: Error) => void) => pool.on("error", handle),
@@ -40,6 +57,7 @@ export function openStore(connectionString: string) {
         ALTER TABLE topics ADD COLUMN IF NOT EXISTS auto_title boolean NOT NULL DEFAULT false;
         ALTER TABLE topics ADD COLUMN IF NOT EXISTS archived boolean NOT NULL DEFAULT false;
         ALTER TABLE topics ADD COLUMN IF NOT EXISTS updated_at timestamptz;
+        CREATE INDEX IF NOT EXISTS topics_archived_idx ON topics (updated_at DESC, id) WHERE archived;
         CREATE TABLE IF NOT EXISTS messages (
           id uuid PRIMARY KEY,
           topic_id uuid NOT NULL REFERENCES topics(id),
@@ -47,6 +65,8 @@ export function openStore(connectionString: string) {
           data jsonb NOT NULL
         );
         CREATE INDEX IF NOT EXISTS messages_topic_position_idx ON messages (topic_id, position);
+        CREATE INDEX IF NOT EXISTS messages_user_submission_idx ON messages (topic_id, position DESC)
+          WHERE data->>'role' = 'user' AND data ? 'submission_id';
         ALTER TABLE messages ADD COLUMN IF NOT EXISTS created_at timestamptz;
         ALTER TABLE messages ALTER COLUMN created_at SET DEFAULT clock_timestamp();
         CREATE TABLE IF NOT EXISTS submissions (
@@ -55,6 +75,8 @@ export function openStore(connectionString: string) {
           message_id uuid NOT NULL REFERENCES messages(id),
           data jsonb NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS submissions_active_idx ON submissions (topic_id)
+          WHERE data->>'status' IN ('accepted','queued','streaming');
         CREATE TABLE IF NOT EXISTS submission_attachments (
           submission_id uuid NOT NULL REFERENCES submissions(id) ON DELETE CASCADE,
           position smallint NOT NULL,
@@ -67,6 +89,8 @@ export function openStore(connectionString: string) {
           data jsonb NOT NULL
         );
         ALTER TABLE controls ADD COLUMN IF NOT EXISTS position bigint GENERATED ALWAYS AS IDENTITY;
+        CREATE INDEX IF NOT EXISTS controls_pending_idx ON controls (topic_id)
+          WHERE data->>'status' IN ('pending','responding');
         CREATE TABLE IF NOT EXISTS commands (
           id uuid PRIMARY KEY,
           topic_id uuid NOT NULL REFERENCES topics(id),
@@ -108,6 +132,8 @@ export function openStore(connectionString: string) {
           content bytea NOT NULL,
           sha256 text NOT NULL
         );
+        ALTER TABLE received_attachments ADD COLUMN IF NOT EXISTS uploaded_at timestamptz NOT NULL DEFAULT now();
+        ALTER TABLE received_attachments ADD COLUMN IF NOT EXISTS source text;
         -- 旧版只在连接器回执前暂存原件。仅为仍有字节的附件补齐消息和重试回执中的同一个 ID。
         DO $upgrade$
         DECLARE
@@ -164,22 +190,8 @@ export function openStore(connectionString: string) {
         ) prior WHERE c.id = a.id;
       `);
     },
-    async transaction<T>(run: (client: PoolClient) => Promise<T>): Promise<T> {
-      const client = await pool.connect();
-      try {
-        await client.query("BEGIN");
-        // shortcut: 单账户的写入共用一把锁。部署多租户时，按账户加锁。
-        await client.query("SELECT pg_advisory_xact_lock(41831011)");
-        const result = await run(client);
-        await client.query("COMMIT");
-        return result;
-      } catch (error) {
-        await client.query("ROLLBACK");
-        throw error;
-      } finally {
-        client.release();
-      }
-    },
+    transaction: <T>(run: (client: PoolClient) => Promise<T>) => transaction(run, false),
+    snapshot: <T>(run: (client: PoolClient) => Promise<T>) => transaction(run, true),
   };
 }
 

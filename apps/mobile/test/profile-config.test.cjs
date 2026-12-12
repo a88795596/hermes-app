@@ -960,7 +960,7 @@ test("工作区接入配置文件路由、配置档案快捷跳转与 Android �
       setError() {},
       workspace: {
         profiles: [{ profile_id: "default", label: "默认" }, { profile_id: "work", label: "工作" }],
-        topics: [], pending: [], unreadInboxIds: new Set(), ready: true, network: "online",
+        topics: [], pending: [], draftItems: {}, unreadInboxIds: new Set(), ready: true, network: "online",
       },
     };
     const exported = {};
@@ -1007,6 +1007,9 @@ test("工作区接入配置文件路由、配置档案快捷跳转与 Android �
         case "./workspace-context": return { useWorkspaceContext: () => context };
         case "./chat/composer-menu": return { ComposerSheet: "ComposerSheet", PickerRow: "PickerRow" };
         case "./chat/topic-list": return { TopicList: "TopicList" };
+        case "./chat/topic-rows": return { firstPendingByTopic: () => new Map(), topicRows: () => [] };
+        case "./directory-pages": return { ArchivePage: "ArchivePage", InboxPage: "InboxPage", SearchPage: "SearchPage" };
+        case "./connection-details": return { CacheSettings: "CacheSettings", HealthDetails: "HealthDetails" };
         case "./chat/assistant-stream-border": return { AssistantStreamBorder: "AssistantStreamBorder" };
         case "./chat/conversation": return {};
         case "./inbox/inbox": return {};

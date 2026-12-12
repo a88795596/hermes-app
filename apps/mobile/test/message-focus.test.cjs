@@ -1,20 +1,15 @@
 const assert = require("node:assert/strict");
-const { readFileSync } = require("node:fs");
+const { loadChat, renderTranscript } = require("./chat-renderer.cjs");
 const test = require("node:test");
-const ts = require("typescript");
 
 function mount(props, platform = "ios", options = {}) {
   const { infiniteHistory = false, webList } = options;
   const values = [], effects = [], calls = [];
   let cursor = 0;
   let submissions = 0;
-  const exported = {};
-  const jsx = (type, props, key) => type?.name === "ConversationTranscript"
-    ? type({ ...props, infiniteHistory, active: options.active }) : ({ type, props, key });
-  const source = ts.transpileModule(readFileSync(require.resolve("../src/chat/conversation.tsx"), "utf8"), {
-    compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS },
-  }).outputText;
-  new Function("exports", "require", source)(exported, (name) => {
+  const jsx = (type, props, key) => type === "FlatList" ? renderTranscript(props, options)
+    : type?.name === "ConversationTranscript" ? type({ ...props, infiniteHistory, active: options.active }) : ({ type, props, key });
+  const exported = loadChat("conversation", (name) => {
     switch (name) {
       case "react/jsx-runtime": return { jsx, jsxs: jsx, Fragment: "Fragment" };
       case "react": return {
@@ -30,10 +25,10 @@ function mount(props, platform = "ios", options = {}) {
           if (!values[index] || dependencies.some((value, i) => value !== values[index][i])) effects.push(effect);
           values[index] = dependencies;
         },
-        useCallback: (callback) => callback,
+        useCallback: (callback) => callback, useEffectEvent: (callback) => callback, useMemo: (make) => make(),
       };
       case "react-native": return {
-        ActivityIndicator: "ActivityIndicator", Pressable: "Pressable", Text: "Text", View: "View", ScrollView: "ScrollView",
+        ActivityIndicator: "ActivityIndicator", FlatList: "FlatList", Pressable: "Pressable", Text: "Text", View: "View", ScrollView: "ScrollView",
         KeyboardAvoidingView: "KeyboardAvoidingView", RefreshControl: "RefreshControl",
         StyleSheet: { create: (styles) => styles, hairlineWidth: 1 }, Platform: { OS: platform },
         Keyboard: { dismiss() {} }, useWindowDimensions: () => ({ width: 390 }),
@@ -75,11 +70,12 @@ function mount(props, platform = "ios", options = {}) {
   const render = () => {
     cursor = 0;
     const tree = exported.Conversation(props);
-    const transcript = find(tree, (node) => node.type === "ScrollView" && node.props.onContentSizeChange);
+    const transcript = find(tree, (node) => node.type === "FlatList" && node.props.onContentSizeChange);
     transcript.props.ref.current = {
       getScrollableNode: () => webList,
-      scrollTo: (options) => calls.push({ kind: "message", ...options }),
-      scrollToEnd: () => calls.push({ kind: "end" }),
+      scrollToOffset: ({ offset, animated }) => calls.push({ kind: "message", y: offset, animated }),
+      scrollToIndex: (args) => calls.push({ kind: "index", ...args }),
+      getNativeScrollRef: () => ({ scrollToEnd: () => calls.push({ kind: "end" }) }),
     };
     effects.splice(0).forEach((effect) => effect());
     return tree;
@@ -93,7 +89,7 @@ function find(node, predicate) {
   if (predicate(node)) return node;
   return find(node.props.children, predicate);
 }
-const transcript = (tree) => find(tree, (node) => node.type === "ScrollView" && node.props.onContentSizeChange);
+const transcript = (tree) => find(tree, (node) => node.type === "FlatList" && node.props.onContentSizeChange);
 const message = (tree, id) => find(tree, (node) => node.key === id);
 const layout = (node, y, height) => node.props.onLayout?.({ nativeEvent: { layout: { y, height } } });
 const reply = (message_id) => ({ message_id, role: "assistant", status: "final", text: message_id });
@@ -154,16 +150,17 @@ test("审批按首次出现的位置与消息交错，追加提问、刷新和�
   const first = control("first", { after_message_id: "q1" });
   detail.controls = [first, control("legacy", { submission_id: "q1" }), control("during", { after_message_id: "a1" }),
     control("before", { after_message_id: null }), control("undated")];
-  const keys = (node) => Array.isArray(node) ? node.flatMap(keys) : !node?.props ? [] :
-    [...(node.key ? [node.key] : []), ...keys(node.props.children)];
-  const order = () => keys(transcript(mount(input).render()).props.children);
+  const order = () => {
+    const { data, keyExtractor } = transcript(mount(input).render()).props;
+    return data.map(keyExtractor);
+  };
   const initial = ["control-undated", "control-before", "q1", "control-first", "control-legacy", "a1", "control-during"];
   assert.deepEqual(order(), initial);
   detail.messages.push(ask("q2"), reply("a2"));
   input.workspace.pending.push({ topic_id: "topic", submission_id: "outbox", created_at: 1, text: "下一问" });
   for (const status of ["pending", "responding", "unknown", "closed"]) {
     first.status = status;
-    assert.deepEqual(order(), [...initial, "q2", "a2", "outbox"]);
+    assert.deepEqual(order(), [...initial, "q2", "a2", "pending:outbox"]);
   }
   detail.messages[1].text = "";
   assert.ok(order().includes("control-during"), "隐藏的空回复仍然保留其后的审批");
@@ -365,9 +362,9 @@ test("每次发送都在内容足够滚动后定位到本次的气泡", async ()
   layout(message(tree, "reply"), 480);
   transcript(tree).props.onContentSizeChange(390, 1000);
 
-  for (const { draft, bubbleTop, contentHeight, expectedHeight, expectedOffset } of [
-    { draft: "下一条", bubbleTop: 948, contentHeight: 1000, expectedHeight: 1532, expectedOffset: 932 },
-    { draft: "再问一条", bubbleTop: 1050, contentHeight: 1532, expectedHeight: 1634, expectedOffset: 1034 },
+  for (const { draft, rowTop, contentHeight, expectedHeight, expectedOffset } of [
+    { draft: "下一条", rowTop: 940, contentHeight: 1000, expectedHeight: 1532, expectedOffset: 932 },
+    { draft: "再问一条", rowTop: 1050, contentHeight: 1532, expectedHeight: 1634, expectedOffset: 1034 },
   ]) {
     input.draft = draft;
     tree = screen.render();
@@ -376,7 +373,7 @@ test("每次发送都在内容足够滚动后定位到本次的气泡", async ()
     await new Promise(setImmediate);
     tree = screen.render();
     const sent = input.workspace.pending.at(-1);
-    layout(message(tree, sent.submission_id), bubbleTop);
+    layout(message(tree, "pending:" + sent.submission_id), rowTop);
     transcript(tree).props.onContentSizeChange(390, contentHeight);
     assert.deepEqual(screen.calls, [], "内容高度不足时等待新的布局");
 
@@ -400,7 +397,7 @@ test("发送定位随服务端气泡更新，回复增长和手动上滑时保�
   await new Promise(setImmediate);
   tree = screen.render();
   const sent = input.workspace.pending[0];
-  layout(message(tree, sent.submission_id), 948);
+  layout(message(tree, "pending:" + sent.submission_id), 940);
   transcript(screen.render()).props.onContentSizeChange(390, 1532);
   screen.calls.length = 0;
 
@@ -442,7 +439,7 @@ test("会话流由用户回翻触发下一页，同一次上滑只请求一次�
   const app = mount(input, "android", { infiniteHistory: true });
   let tree = app.render();
   let list = transcript(tree).props;
-  assert.deepEqual(list.maintainVisibleContentPosition, { minIndexForVisible: 1 });
+  assert.deepEqual(list.maintainVisibleContentPosition, { minIndexForVisible: 0 }, "FlatList 自动跳过列表头");
   list.onScroll(scrollEvent(500));
   list.onScroll(scrollEvent(70));
   assert.deepEqual(requests, [], "初始化和程序滚动不会自动翻页");
@@ -571,4 +568,191 @@ test("网络断开或会话已确认空闲时，过期 streaming 消息不再显
   assert.equal(findText(idleTree, "回复中…"), undefined);
   assert.equal(findText(idleTree, "Hermes 正在回复…"), undefined);
   assert.equal(find(idleTree, (node) => node.props?.title === "停止回复"), undefined);
+});
+
+test("普通话题只挂载一批消息，能跳到未测量的通知行并回到最新", () => {
+  const input = props({ targetMessageId: "m75" });
+  input.workspace.detail.messages = Array.from({ length: 40 }, (_, i) => reply("m" + (i + 60)));
+  input.workspace.historyByTopic = { topic: { messages: Array.from({ length: 60 }, (_, i) => reply("m" + i)), hasMore: true } };
+  const measured = [];
+  const options = { first: 0, onCellLayout: (index) => measured.push(index) };
+  const app = mount(input, "android", options);
+  const tree = app.render();
+  const list = transcript(tree).props;
+  assert.equal(list.data.length, 33, "通知前只需先渲染一批紧邻的消息");
+  assert.ok(list.initialNumToRender < list.data.length && list.windowSize > 0);
+  assert.equal(message(tree, "m75"), undefined);
+  assert.ok(find(tree, (node) => node.props.title === "加载更早消息"));
+  assert.deepEqual(app.calls.at(-1), { kind: "index", index: 8, animated: false });
+  list.onScrollToIndexFailed({ index: 8, averageItemLength: 80 });
+  assert.deepEqual(app.calls.at(-1), { kind: "message", y: 640, animated: false });
+  options.first = 8;
+  layout(message(app.render(), "m75"), 6250, 60);
+  assert.deepEqual(measured, [8], "透传行布局事件给 FlatList");
+  assert.deepEqual(app.calls.at(-1), { kind: "message", y: 6242, animated: false });
+  list.onScroll(scrollEvent(6242, 9000));
+  find(app.render(), (node) => node.props.accessibilityLabel === "回到最新消息").props.onPress();
+  assert.equal(app.calls.at(-1).kind, "end");
+  list.onContentSizeChange(390, 9200);
+  assert.equal(app.calls.at(-1).kind, "end", "回到最新后恢复自动跟随");
+});
+
+test("普通话题上滑加载历史，在原生端保留首条可见消息", () => {
+  const input = props();
+  input.workspace.detail.messages = [reply("latest")];
+  input.workspace.historyByTopic = { topic: { messages: [], hasMore: true, loading: false } };
+  const requests = [];
+  input.workspace.loadOlderHistory = async (id) => { requests.push(id); };
+  const app = mount(input);
+  const list = transcript(app.render()).props;
+  assert.deepEqual(list.maintainVisibleContentPosition, { minIndexForVisible: 0 });
+  list.onScroll(scrollEvent(800));
+  list.onScrollBeginDrag();
+  list.onScroll(scrollEvent(80));
+  list.onScroll(scrollEvent(40));
+  assert.deepEqual(requests, [input.id]);
+});
+
+test("澄清卡片滚出虚拟窗口再返回时保留答复，重试沿用编号", async () => {
+  const input = props();
+  input.workspace.detail.messages = Array.from({ length: 30 }, (_, i) => reply("m" + i));
+  input.workspace.detail.controls = [{ control_id: "ask", kind: "clarify", prompt: "回复", status: "pending",
+    after_message_id: "m0", choices: [] }];
+  const submissions = [];
+  input.workspace.answer = async (_control, id, text) => {
+    submissions.push([id, text]);
+    if (submissions.length === 1) throw new Error("超时");
+  };
+  const options = { first: 0 };
+  const app = mount(input, "ios", options);
+  const prompt = () => {
+    const row = find(app.render(), (node) => node.props.control?.control_id === "ask");
+    return row?.type(row.props);
+  };
+  const field = () => find(prompt(), (node) => node.props.accessibilityLabel === "澄清答复");
+  field().props.onChangeText("保留答复");
+  options.first = 16;
+  assert.equal(prompt(), undefined);
+  options.first = 0;
+  assert.equal(field().props.value, "保留答复");
+  const answer = () => find(prompt(), (node) => node.props.title === "回复").props.onPress();
+  answer();
+  await new Promise(setImmediate);
+  options.first = 16;
+  app.render();
+  options.first = 0;
+  assert.ok(find(prompt(), (node) => node.props.children === "超时"));
+  answer();
+  await new Promise(setImmediate);
+  assert.deepEqual(submissions, [["submission-1", "保留答复"], ["submission-1", "保留答复"]]);
+});
+
+test("引用将每一行和附件名作为引用文字，原草稿和附件不丢失", () => {
+  const input = props({ draft: "请核对这段话", attachments: [{ name: "原附件", mime: "text/plain" }],
+    onAttachmentsChange: () => assert.fail("引用不改变附件") });
+  input.workspace.detail.messages = [{ ...reply("one"), text: "/branch\r\n第二行", attachments: [{ name: "报告.pdf" }] }];
+  const drafts = [];
+  input.onDraftChange = (text) => drafts.push(text);
+  const app = mount(input);
+  find(app.render(), (node) => node.props.accessibilityLabel === "引用消息").props.onPress();
+  assert.deepEqual(drafts, ["> Hermes：/branch\n> 第二行\n> 附件 · 报告.pdf\n\n请核对这段话"]);
+});
+
+test("工具栏导出 Markdown 按需读取完整话题，离线缺页时标明范围并保留草稿", async () => {
+  const topic = { topic_id: "topic", title: "会话" };
+  const messages = [reply("old"), reply("now")];
+  for (const history_cursor of [null, "missing"]) {
+    const input = props({ topic: { ...topic, status: "ready" }, onDraftChange: () => assert.fail("工具栏操作不改草稿") });
+    input.workspace.detail = { topic, messages: [messages[1]], history_cursor: "before" };
+    input.workspace.readFullTopic = async () => ({ topic, messages, history_cursor });
+    const app = mount(input, "web");
+    find(app.render(), (node) => node.props.title === "导出 Markdown").props.onPress();
+    await new Promise(setImmediate);
+    assert.deepEqual(app.calls.at(-1), { kind: "save", messages, title: topic.title, args: "md" });
+    const warning = find(app.render(), (node) => node.props.children === "仅导出了本地已有的记录，部分历史消息尚未下载。");
+    assert.equal(Boolean(warning), Boolean(history_cursor));
+  }
+});
+
+test("服务端消息替换待发行时重新校准同一位置，浏览器的自动锚定不改变发送目标", async () => {
+  const input = props();
+  input.workspace.detail.messages = [reply("earlier")];
+  input.workspace.enqueue = async (item) => { input.workspace.pending.push(item); };
+  const app = mount(input, "web");
+  let tree = app.render();
+  layout(transcript(tree), 0, 600);
+  find(tree, (node) => node.props.accessibilityLabel === "发送").props.onPress();
+  await new Promise(setImmediate);
+  tree = app.render();
+  const sent = input.workspace.pending[0];
+  layout(message(tree, "pending:" + sent.submission_id), 940);
+  transcript(tree).props.onContentSizeChange(390, 1532);
+  assert.deepEqual(app.calls.at(-1), { kind: "message", y: 932, animated: false });
+  app.calls.length = 0;
+  input.workspace.pending = [];
+  input.workspace.detail.messages = [reply("earlier"), { ...reply("accepted"), role: "user", submission_id: sent.submission_id }];
+  tree = app.render();
+  transcript(tree).props.onScroll(scrollEvent(847));
+  layout(message(tree, "accepted"), 940);
+  assert.deepEqual(app.calls.at(-1), { kind: "message", y: 932, animated: false });
+});
+
+test("网页翻页时旧行被虚拟列表回收，浏览器临时限制滚动距离后仍能恢复原锚点", async (t) => {
+  class Element {}
+  const original = global.HTMLElement;
+  global.HTMLElement = Element;
+  t.after(() => { if (original) global.HTMLElement = original; else delete global.HTMLElement; });
+  const webList = new Element();
+  let scrollTop = 30, max = 400, contentY = 28;
+  Object.defineProperty(webList, "scrollTop", {
+    get: () => scrollTop, set: (y) => { scrollTop = Math.min(max, y); },
+  });
+  webList.getBoundingClientRect = () => ({ top: 0 });
+  const row = () => ({ id: "transcript-message-reading", getBoundingClientRect: () => ({
+    top: contentY - scrollTop, bottom: contentY - scrollTop + 90,
+  }) });
+  let mounted = [row()];
+  webList.querySelectorAll = () => mounted;
+  webList.contains = (node) => mounted.includes(node);
+  const input = props();
+  input.workspace.detail.messages = [reply("reading")];
+  input.workspace.historyByTopic = { topic: { messages: [], hasMore: true, loading: false } };
+  input.workspace.loadOlderHistory = async () => {};
+  const app = mount(input, "web", { webList });
+  await transcript(app.render()).props.refreshControl.props.onRefresh();
+  mounted = [];
+  input.workspace.historyByTopic.topic = {
+    messages: Array.from({ length: 40 }, (_, i) => reply("m" + i)), hasMore: false, loading: false,
+  };
+  const list = transcript(app.render()).props;
+  assert.deepEqual(app.calls.at(-1), { kind: "index", index: 40, animated: false });
+  mounted = [row()];
+  contentY = 6028;
+  list.onContentSizeChange(390, 1000);
+  assert.equal(webList.scrollTop, 400);
+  list.onScroll(scrollEvent(400, 1000));
+  max = 7200;
+  list.onContentSizeChange(390, 7800);
+  assert.equal(mounted[0].getBoundingClientRect().top, -2);
+});
+
+test("万条通知快照从目标附近挂载，本地翻页不重复请求，回到最新直接打开尾页", () => {
+  const input = props({ targetMessageId: "m9350" });
+  input.workspace.detail.messages = Array.from({ length: 10000 }, (_, i) => reply("m" + i));
+  input.workspace.historyByTopic = { topic: { messages: [], hasMore: false } };
+  input.workspace.loadOlderHistory = () => assert.fail("本地已有更早的消息");
+  const app = mount(input, "web");
+  const list = () => transcript(app.render()).props;
+  const initial = list();
+  assert.equal(initial.data[initial.initialNumToRender].key, "m9350");
+  const tree = app.render();
+  find(tree, (node) => node.props.title === "加载更早消息").props.onPress();
+  const earlier = list();
+  assert.equal(earlier.data.length - initial.data.length, 40);
+  assert.equal(earlier.data[40].key, initial.data[0].key);
+  earlier.onScroll(scrollEvent(500, 3000));
+  find(app.render(), (node) => node.props.accessibilityLabel === "回到最新消息").props.onPress();
+  const recent = list();
+  assert.equal(recent.data.length, 40);
+  assert.equal(recent.data.at(-1).key, "m9999");
 });

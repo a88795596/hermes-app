@@ -1,3 +1,4 @@
+from contextlib import closing
 import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -39,7 +40,7 @@ class SpoolSchedulingTest(unittest.TestCase):
         self.assertEqual(next(spool.attachments(self.path, bad))[1], b"saved report")
 
     def test_legacy_records_gain_state_without_changing_targets(self):
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("CREATE TABLE deliveries (delivery_id TEXT PRIMARY KEY, profile_ref TEXT NOT NULL, text TEXT NOT NULL)")
             db.execute("INSERT INTO deliveries VALUES ('old', 'work', 'legacy')")
         self.path.chmod(0o600)
@@ -135,7 +136,7 @@ class SpoolSchedulingTest(unittest.TestCase):
         self.assertTrue(token)
         spool.ack(self.path, delivery, attempt_token=token)
         self.assertEqual(spool.inspect_queue(self.path, "work"), [])
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM delivery_state").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM delivery_sessions").fetchone()[0], 0)
 

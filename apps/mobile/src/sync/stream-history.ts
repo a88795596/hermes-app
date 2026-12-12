@@ -26,7 +26,7 @@ export function boundedDetail(detail: TopicDetail) {
 export function recentHistory(detail: TopicDetail, previous?: StreamHistory): StreamHistory {
   const cursor = detail.history_cursor ?? null;
   const fresh = { detail, messages: [], cursor, hasMore: cursor !== null, loading: false };
-  if (!cursor || !previous || previous.detail.history_cursor === undefined) return fresh;
+  if (!cursor || !previous) return fresh;
   const first = detail.messages[0]?.message_id;
   const oldHead = previous.detail.messages;
   if (first === oldHead[0]?.message_id) {

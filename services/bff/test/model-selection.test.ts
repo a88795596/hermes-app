@@ -34,7 +34,7 @@ test("模型请求保留 Global 范围、风险确认与幂等性，只使用话
       return { rows: [], rowCount: sql.includes("FROM submissions") && busy ? 1 : 0 };
     },
   };
-  const store = { ...db, transaction: (fn: (value: typeof db) => unknown) => fn(db) } as unknown as Store;
+  const store = { ...db, snapshot: (fn: (value: typeof db) => unknown) => fn(db), transaction: (fn: (value: typeof db) => unknown) => fn(db) } as unknown as Store;
   const app = Fastify();
   app.register(websocket);
   app.register(async (api) => registerPersonalRoutes(api, store, {

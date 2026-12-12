@@ -82,7 +82,7 @@ async function main(): Promise<void> {
       const started = Date.now();
       const peer = new WebSocket(url, {
         headers: { Authorization: `Bearer ${token}`, 'X-Hermes-Mobile-Topic-Query': '1', 'X-Hermes-Mobile-Reasoning': '1',
-          'X-Hermes-Mobile-Attachments': '1', 'X-Hermes-Mobile-Native-Commands': '1',
+          'X-Hermes-Mobile-Watch-Receipts': '1', 'X-Hermes-Mobile-Attachments': '1', 'X-Hermes-Mobile-Native-Commands': '1',
           ...(manage && {
             'X-Hermes-Mobile-Management': '1',
             'X-Hermes-Mobile-Nous-Login': '1',
@@ -96,6 +96,7 @@ async function main(): Promise<void> {
       const resultIds = new Set<string>();
       const sentResults = new Map<string, string>();
       const eventIds = new Set<string>();
+      const completedWatches: string[] = [];
       const assigned = new Set<string>();
       const awaitingCreateAck = new Map<string, string>();
       let querying = 0;
@@ -109,6 +110,11 @@ async function main(): Promise<void> {
       flush = () => {
         if (!current()) return;
         try {
+          // 短时写入背压时等下一次 flush。断线后 BFF 会按新连接重新发起订阅。
+          while (completedWatches.length) {
+            if (!send({ ...result(completedWatches[0], 'ok') })) return;
+            completedWatches.shift();
+          }
           for (const { id, body } of spool.results(resultIds, 64 - resultIds.size - eventIds.size)) {
             if (!send(body)) return;
             resultIds.add(id);
@@ -221,14 +227,18 @@ async function main(): Promise<void> {
                 error: '旧会话需要配置 Hermes HTTP Runs 才能继续。请新建会话或恢复旧配置。',
               }) });
             }
+            // watch 是连接级流控回执，不进入持久队列，也不等待 BFF 再次确认。
+            if (frame.kind === 'watch' && current()) completedWatches.push(frame.command_id);
             flush();
           }
         };
-        const task = (http ? httpCommands.then(run) : run()).catch(() => {
+        // HTTP 后端按话题排队。恢复订阅可以跨话题并行，避免一个慢标题查询占满整批等待时间。
+        const serialize = http && frame.kind !== 'watch';
+        const task = (serialize ? httpCommands.then(run) : run()).catch(() => {
           process.stderr.write('连接器无法处理 Hermes 命令，正在重新连接\n');
           peer.terminate();
         }).finally(() => { queued -= 1; });
-        if (http) httpCommands = task;
+        if (serialize) httpCommands = task;
         track(task);
       });
       await new Promise<void>((resolve) => peer.once('close', () => resolve()));

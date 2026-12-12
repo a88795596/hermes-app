@@ -155,3 +155,5 @@ pnpm --filter @hermes-mobile/mobile exec hot-updater bundle disable <Bundle-ID>
 当前使用 HTTPS、管理鉴权、客户端 Key 和有时效的下载链接，未启用 Bundle Signing。若启用签名，应先把公钥写入原生配置并发布新安装包，再推送匹配私钥签名的更新。 [签名配置](https://hot-updater.dev/docs/guides/bundle-signing)
 
 服务测试默认覆盖鉴权和文件存储。另设 `TEST_UPDATES_DATABASE_URL` 指向隔离测试数据库后，`pnpm test` 会执行真实 PostgreSQL 的发布、指纹匹配、下载与停用回退测试。当前文件存储只实现发布所需操作，尚不支持 `hot-updater storage prune`，不要手工删除仍被发布记录引用的文件。
+
+如需统计或清理无引用文件，请在暂停发布后使用项目的 `pnpm storage:updates` 预演。操作步骤和回退版本保护见[存储维护指南](operations.md)。
