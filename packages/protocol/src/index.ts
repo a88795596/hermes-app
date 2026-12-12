@@ -386,6 +386,97 @@ export interface AgentUpdateStatus {
   message: string;
 }
 
+export type ConfigPathSegment = string | number;
+
+export type ConfigNodeKind =
+  | "boolean"
+  | "integer"
+  | "number"
+  | "string"
+  | "enum"
+  | "secret"
+  | "string_list"
+  | "object"
+  | "map"
+  | "object_list";
+
+export type ConfigSecretState = "unset" | "set" | "env_ref";
+
+export interface ConfigItemSchema {
+  kind: Exclude<ConfigNodeKind, "object_list">;
+  fields?: Omit<ConfigNode, "path" | "explicit" | "customized" | "value" | "secret_state" | "env_ref">[];
+  options?: string[];
+}
+
+export interface ConfigNode {
+  path: ConfigPathSegment[];
+  key: string;
+  kind: ConfigNodeKind;
+  value?: unknown;
+  default_value?: unknown;
+  explicit: boolean;
+  customized: boolean;
+  secret_state?: ConfigSecretState;
+  env_ref?: string;
+  options?: string[];
+  min?: number;
+  max?: number;
+  description?: string;
+  title?: string;
+  restart_required?: boolean;
+  delegated?: "models" | "mcp";
+  source: "schema" | "extra";
+  children?: ConfigNode[];
+  item_schema?: ConfigItemSchema;
+  items?: ConfigNode[][];
+  anchor_readonly?: boolean;
+}
+
+export interface ConfigSection {
+  id: string;
+  title?: string;
+  delegated?: "models" | "mcp";
+  customized_count: number;
+  nodes: ConfigNode[];
+}
+
+export interface ProfileConfigDocument {
+  revision: string;
+  schema_source: "hermes" | "fallback";
+  sections: ConfigSection[];
+}
+
+export type ConfigPatchOperation =
+  | { op: "set"; path: ConfigPathSegment[]; value: unknown }
+  | { op: "unset"; path: ConfigPathSegment[] }
+  | { op: "set_secret"; path: ConfigPathSegment[]; value: string }
+  | { op: "clear_secret"; path: ConfigPathSegment[] }
+  | { op: "list_append"; path: ConfigPathSegment[]; value: Record<string, unknown> }
+  | { op: "list_remove"; path: ConfigPathSegment[]; index: number };
+
+export interface ProfileConfigPatch {
+  revision: string;
+  changes: ConfigPatchOperation[];
+}
+
+export interface ProfileConfigPatchResult {
+  ok: true;
+  revision: string;
+  restart_required?: boolean;
+}
+
+export interface ProfileEnvEntry {
+  key: string;
+  category: string;
+  label?: string;
+  configured: boolean;
+  referenced_in_config: boolean;
+}
+
+export interface ProfileEnvList {
+  entries: ProfileEnvEntry[];
+}
+
 export const managementOperations = {
   "agent.version": "read", "agent.update.prepare": "read", "agent.update.apply": "write", "agent.update.status": "read",
   "nous.start": "write", "nous.poll": "read", "nous.cancel": "write",
@@ -393,6 +484,8 @@ export const managementOperations = {
   "cron.pause": "write", "cron.resume": "write", "cron.trigger": "write", "cron.remove": "write",
   "model.list": "read", "model.options": "read", "model.set": "write",
   "model.keys": "read", "model.key": "write", "model.key.remove": "write",
+  "config.read": "read", "config.patch": "write",
+  "env.list": "read", "env.set": "write", "env.remove": "write",
   "logs.read": "read", "logs.level": "write",
   "skill.list": "read", "skill.read": "read", "skill.create": "write", "skill.edit": "write",
   "skill.toggle": "write", "skill.install": "write",
