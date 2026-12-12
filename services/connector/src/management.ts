@@ -1,11 +1,21 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { posix, win32 } from 'node:path';
-import { managementOperations, managementTimeout, type ManagementRequest, type ManagementResult } from '@hermes-mobile/protocol';
+import { managementOperations, managementTimeout, type ManagementRequest, type ManagementResult, type ProfileConfigPatchResult } from '@hermes-mobile/protocol';
 import { load } from 'js-yaml';
 import { object, type JsonObject } from './gateway.js';
 import { boundedText } from './wire.js';
 import { createDashboardUpdate, type HostUpdate } from './dashboard-update.js';
 import { NativeCommandFailure } from './native-commands.js';
+import { buildProfileEnvList, isManagedProviderKey, validateEnvKey, validateEnvValue } from './profile-env.js';
+import { buildProfileConfigDocument, computeConfigRevision } from './profile-config-schema.js';
+import {
+  applyConfigPatchToYaml,
+  buildPartialConfigMerge,
+  findAnchorMergePaths,
+  hasAnchorMergeConflict,
+  shouldUseRawYamlWrite,
+  validateConfigPatch,
+} from './profile-config-patch.js';
 
 export type DashboardManagement = ((frame: ManagementRequest) => Promise<ManagementResult>) & { updateHost?: HostUpdate };
 
@@ -96,10 +106,10 @@ function cronInput(value: unknown, creating: boolean) {
 
 function providerKeys(value: unknown) {
   return Object.entries(object(value) ?? {}).flatMap(([key, raw]) => {
-    const row = object(raw);
-    if (!row || row.category !== 'provider' || !row.is_password || typeof row.provider !== 'string' || !row.provider
-      || !/^[A-Z][A-Z0-9_]{0,127}$/u.test(key)) return [];
-    return [{ key, provider: row.provider, label: typeof row.provider_label === 'string' ? row.provider_label : row.provider,
+    if (!isManagedProviderKey(key, raw)) return [];
+    const row = object(raw)!;
+    const provider = row.provider as string;
+    return [{ key, provider, label: typeof row.provider_label === 'string' ? row.provider_label : provider,
       configured: row.is_set === true }];
   });
 }
@@ -213,7 +223,8 @@ export function createDashboardManagement(origin: string, token: string, fetchRe
       const detail = object(await readJson(response, 8192).catch(() => undefined))?.detail;
       if ([400, 404, 409, 422, 429].includes(response.status)) {
         // FastAPI 的校验详情可能回显只写字段。
-        const secret = operation.startsWith('nous.') || ['model.set', 'model.key', 'mcp.add', 'mcp.edit', 'mcp.token', 'mcp.install'].includes(operation);
+        const secret = operation.startsWith('nous.')
+          || ['model.set', 'model.key', 'mcp.add', 'mcp.edit', 'mcp.token', 'mcp.install', 'config.patch', 'env.set'].includes(operation);
         const message = `Hermes 拒绝了请求（${response.status}）。`;
         throw new Refusal(response.status, !secret && typeof detail === 'string' && detail.trim()
           ? `${message}\n${boundedText(detail, 1800)}` : message);
@@ -429,6 +440,106 @@ export function createDashboardManagement(origin: string, token: string, fetchRe
           const value = remove ? undefined : text(input.value, 'API 密钥', 4096).trim();
           if (!providerKeys(await request('GET', '/env')).some((row) => row.key === key)) invalid('请选择已知模型服务商的密钥。');
           await request(remove ? 'DELETE' : 'PUT', '/env', { key, value });
+          return { ok: true };
+        }
+        case 'config.read': {
+          fields(input, []);
+          const optionalGet = (path: string) => request('GET', path).catch((failure: unknown) => {
+            if (failure instanceof Refusal && failure.status === 404) return undefined;
+            throw failure;
+          });
+          const [rawPayload, schemaPayload, defaultsPayload] = await Promise.all([
+            request('GET', '/config/raw'),
+            optionalGet('/config/schema'),
+            optionalGet('/config/defaults'),
+          ]);
+          const rawObj = object(rawPayload);
+          if (typeof rawObj?.yaml !== 'string') throw new Error('Hermes 配置响应无效');
+          const effectiveConfigPayload = defaultsPayload === undefined ? await optionalGet('/config') : undefined;
+          return buildProfileConfigDocument({
+            rawYaml: rawObj.yaml,
+            schemaPayload,
+            defaultsPayload,
+            effectiveConfigPayload,
+          });
+        }
+        case 'config.patch': {
+          const patch = validateConfigPatch(input, invalid);
+          const currentRaw = object(await request('GET', '/config/raw'));
+          if (typeof currentRaw?.yaml !== 'string') throw new Error('Hermes 配置响应无效');
+          const currentYaml = currentRaw.yaml;
+          if (computeConfigRevision(currentYaml) !== patch.revision) {
+            throw new Refusal(409, '主机上的配置文件已更新，请刷新后再保存。');
+          }
+          const anchorPaths = findAnchorMergePaths(currentYaml);
+          if (hasAnchorMergeConflict(patch.changes, anchorPaths)) {
+            throw new Refusal(409, '该配置项依赖 YAML 锚点合并（<<），为避免破坏锚点定义，请在主机上编辑。');
+          }
+          let restartRequired = false;
+          if (shouldUseRawYamlWrite(patch.changes, currentYaml)) {
+            const nextYaml = applyConfigPatchToYaml(
+              currentYaml,
+              patch.changes,
+              (message) => { throw new Refusal(409, message); },
+              invalid,
+            );
+            let writeResult: unknown;
+            try {
+              writeResult = await request('PUT', '/config/raw', { yaml: nextYaml });
+            } catch (failure: unknown) {
+              if (failure instanceof Refusal && failure.status === 404) {
+                throw new Refusal(409, '当前 Hermes 控制台版本不支持删除配置键或恢复默认，请升级 Hermes Agent 后重试。');
+              }
+              throw failure;
+            }
+            const writeObj = object(writeResult);
+            if (writeObj?.restart_required === true || writeObj?.requires_restart === true) restartRequired = true;
+          } else {
+            const partial = buildPartialConfigMerge(patch.changes);
+            const writeResult = await request('PUT', '/config', { config: partial });
+            const writeObj = object(writeResult);
+            if (writeObj?.restart_required === true || writeObj?.requires_restart === true) restartRequired = true;
+          }
+          const updatedRaw = object(await request('GET', '/config/raw'));
+          if (typeof updatedRaw?.yaml !== 'string') throw new Error('Hermes 配置响应无效');
+          const result: ProfileConfigPatchResult = {
+            ok: true,
+            revision: computeConfigRevision(updatedRaw.yaml),
+            ...(restartRequired ? { restart_required: true } : {}),
+          };
+          return result;
+        }
+        case 'env.list': {
+          fields(input, []);
+          const [envMap, rawPayload] = await Promise.all([
+            request('GET', '/env'),
+            request('GET', '/config/raw').catch((failure: unknown) => {
+              if (failure instanceof Refusal && failure.status === 404) return { yaml: '' };
+              throw failure;
+            }),
+          ]);
+          const rawYaml = typeof object(rawPayload)?.yaml === 'string' ? object(rawPayload)!.yaml as string : '';
+          return buildProfileEnvList(envMap, rawYaml);
+        }
+        case 'env.set': {
+          fields(input, ['key', 'value']);
+          const key = validateEnvKey(input.key, invalid);
+          const value = validateEnvValue(input.value, invalid);
+          const envMap = object(await request('GET', '/env')) ?? {};
+          if (Object.hasOwn(envMap, key) && isManagedProviderKey(key, envMap[key])) {
+            invalid('模型服务商 API 密钥请在「模型设置」中管理。');
+          }
+          await request('PUT', '/env', { key, value });
+          return { ok: true };
+        }
+        case 'env.remove': {
+          fields(input, ['key']);
+          const key = validateEnvKey(input.key, invalid);
+          const envMap = object(await request('GET', '/env')) ?? {};
+          if (Object.hasOwn(envMap, key) && isManagedProviderKey(key, envMap[key])) {
+            invalid('模型服务商 API 密钥请在「模型设置」中管理。');
+          }
+          await request('DELETE', '/env', { key });
           return { ok: true };
         }
         case 'logs.read': {
