@@ -40,6 +40,7 @@ type WorkspaceParams = {
   messageId?: string;
   newProfileId?: string;
   archived?: string;
+  view?: string;
 };
 const tabs = Object.keys(sections) as Section[];
 const inactiveSubmission = new Set<Message["status"]>(["final", "failed", "unknown", "cancelled"]);
@@ -134,7 +135,8 @@ function Workspace({ params }: { params: WorkspaceParams }) {
   const managementPage = settingsPage === "manage" || settingsPage === "profiles" || settingsPage === "connection"
     || settingsPage === "archive" || settingsPage === "version" ? undefined : settingsPage;
   const pageTitle = settingsPage === "profiles" ? "配置档案" : archived ? "已归档会话"
-    : settingsPage === "connection" ? "连接" : settingsPage === "models" ? "模型设置" : settingsPage === "version" ? "版本信息"
+    : settingsPage === "connection" ? "连接" : settingsPage === "models" ? "模型设置"
+    : settingsPage === "config" ? "配置文件" : settingsPage === "version" ? "版本信息"
       : settingsPage ? "管理" : sections[section].title;
   const rows: TopicListRow[] = topicListPage ? workspace.topics
     .filter((item) => Boolean(item.archived) === archived && (archived || !profile || item.profile_id === profile.profile_id))
@@ -191,20 +193,34 @@ function Workspace({ params }: { params: WorkspaceParams }) {
     router.back();
   }, [router]);
 
-  const modelPageBack = useRef<() => void>(undefined);
-  const registerModelBack = useCallback((handler?: () => void) => { modelPageBack.current = handler; }, []);
+  const openManagementPage = useCallback((next: ManagementPage, options?: { view?: "keys" }) => {
+    Keyboard.dismiss();
+    setProfilesExpanded(false);
+    setChatSettingsPage(undefined);
+    router.push({ pathname: "/[page]", params: { page: next, ...(options?.view && { view: options.view }) } });
+    setError(undefined);
+  }, [router, setError]);
+
+  const managementPageBack = useRef<() => void>(undefined);
+  const registerManagementBack = useCallback((handler?: () => void) => { managementPageBack.current = handler; }, []);
   const closeModelSettings = useCallback(() => {
     Keyboard.dismiss();
+    const stack = navigation.getState();
+    const previous = stack?.routes[stack.index - 1]?.params;
+    if (previous && "page" in previous && previous.page === "config") {
+      router.back();
+      return;
+    }
     setSection("settings");
     if (router.canDismiss()) router.dismissAll();
     else router.replace("/");
-  }, [router, setSection]);
+  }, [navigation, router, setSection]);
 
   const closeManagement = useCallback(() => {
     Keyboard.dismiss();
     const stack = navigation.getState();
     const previous = stack?.routes[stack.index - 1]?.params;
-    if (previous && "page" in previous && previous.page === "manage") router.back();
+    if (previous && "page" in previous && (previous.page === "manage" || previous.page === "profiles" || previous.page === "config")) router.back();
     else router.replace({ pathname: "/[page]", params: { page: "manage" } });
   }, [navigation, router]);
 
@@ -213,10 +229,14 @@ function Workspace({ params }: { params: WorkspaceParams }) {
   }, []));
 
   useFocusEffect(useCallback(() => {
-    if (Platform.OS !== "android" || (params.page && params.page !== "models")) return;
+    if (Platform.OS !== "android" || (params.page && params.page !== "models" && params.page !== "config")) return;
     const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
       if (params.page === "models") {
-        (modelPageBack.current ?? closeModelSettings)();
+        (managementPageBack.current ?? closeModelSettings)();
+        return true;
+      }
+      if (params.page === "config") {
+        (managementPageBack.current ?? closeManagement)();
         return true;
       }
       if (page !== "topics") {
@@ -226,7 +246,7 @@ function Workspace({ params }: { params: WorkspaceParams }) {
       return false;
     });
     return () => subscription.remove();
-  }, [closeModelSettings, page, params.page, showPage]));
+  }, [closeManagement, closeModelSettings, page, params.page, showPage]));
 
   async function enablePush() {
     setPush("enabling");
@@ -511,10 +531,14 @@ function Workspace({ params }: { params: WorkspaceParams }) {
   }
 
   const content = managementPage && profile ? (
-    <ManagementScreen key={`${profile.profile_id}:${managementPage}`} page={managementPage} profile={profile} request={workspace.call}
+    <ManagementScreen key={`${profile.profile_id}:${managementPage}${params.view ? `:${params.view}` : ""}`}
+      page={managementPage} profile={profile} request={workspace.call}
       onBack={managementPage === "models" ? closeModelSettings : closeManagement} onTabVisibilityChange={setManagementTabsVisible}
-      onRequestBackChange={managementPage === "models" ? registerModelBack : undefined}
-      profileSelector={managementPage === "models" && <ManagementProfileSelector profiles={workspace.profiles} profile={profile} onProfile={setProfileId} />} />
+      onRequestBackChange={managementPage === "models" || managementPage === "config" ? registerManagementBack : undefined}
+      initialView={managementPage === "models" && params.view === "keys" ? "keys" : undefined}
+      onOpenPage={managementPage === "config" ? openManagementPage : undefined}
+      profileSelector={(managementPage === "models" || managementPage === "config")
+        && <ManagementProfileSelector profiles={workspace.profiles} profile={profile} onProfile={setProfileId} />} />
   ) : (
     <>
       {page === "topics" ? (
@@ -603,7 +627,8 @@ function Workspace({ params }: { params: WorkspaceParams }) {
             <AgentVersionSection profiles={workspace.profiles} request={workspace.call} connected={connected} />
           </>
         )}
-        {page === "profiles" && <ProfileSettings profiles={workspace.profiles} session={session} onSave={workspace.saveProfilePreferences} />}
+        {page === "profiles" && <ProfileSettings profiles={workspace.profiles} session={session} onSave={workspace.saveProfilePreferences}
+          onOpenConfig={(id) => { setProfileId(id); showPage("config"); }} />}
         {page === "models" && !profile && <EmptyState icon="model" title="暂无 Hermes 配置档案" />}
         {(page === "manage" || (managementPage && managementPage !== "models")) && (
           <ManagementMenu profiles={workspace.profiles} profile={profile} onProfile={setProfileId} onOpen={showPage} />

@@ -36,7 +36,7 @@ function runtime() {
   const deps = {
     "react": { useState, useRef: (initial) => useState({ current: initial })[0] },
     "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
-    "react-native": { ScrollView: "ScrollView", View: "View", Text: "Text", StyleSheet: { create: (value) => value } },
+    "react-native": { ScrollView: "ScrollView", View: "View", Text: "Text", StyleSheet: { create: (value) => value, hairlineWidth: 1 } },
     "expo-image": { Image: "Image" },
     "@hermes-mobile/protocol": { MAX_PROFILE_ALIAS_LENGTH: 64 },
     "../chat/composer-menu": { ComposerSheet: "ComposerSheet", PickerRow: "PickerRow" },
@@ -54,12 +54,16 @@ function runtime() {
   }
   const profile = { profile_id: "work", label: "work", alias: "工作助手", avatar_url: "/avatar", is_default: false };
   const saves = [];
+  const openedConfigs = [];
   let save = async (...args) => { saves.push(args); };
-  const list = mount(ProfileSettings, { profiles: [profile], session: {}, onSave: (...args) => save(...args) });
+  const list = mount(ProfileSettings, {
+    profiles: [profile], session: {}, onSave: (...args) => save(...args),
+    onOpenConfig: (id) => openedConfigs.push(id),
+  });
   byType(list.render(), "PickerRow").props.onPress();
   const editorNode = nodes(list.render()).find((node) => typeof node.type === "function");
   const editor = mount(editorNode.type, editorNode.props);
-  return { list, editor, profile, saves, deps, setSave: (next) => { save = next; } };
+  return { list, editor, profile, saves, openedConfigs, deps, setSave: (next) => { save = next; } };
 }
 
 test("配置档案列表显示别名、头像及共享首页默认标记", () => {
@@ -110,6 +114,28 @@ test("取消图片选择不产生变更，上传失败保留编辑内容并允�
   action(editor.render(), "保存").props.onPress();
   await tick();
   assert.deepEqual(saves, [["work", { alias: "新别名" }]]);
+});
+
+test("配置档案弹窗提供编辑 Hermes 配置入口，提交中禁用且点击后关闭并直达配置", async () => {
+  const { list, editor, openedConfigs, setSave } = runtime();
+  const shortcut = () => action(editor.render(), "编辑 Hermes 配置");
+  assert.ok(shortcut());
+  assert.equal(shortcut().props.disabled, false);
+
+  // Disabled while saving
+  byType(editor.render(), "EditField").props.onChangeText("新名称");
+  let finish;
+  setSave(() => new Promise((resolve) => { finish = resolve; }));
+  action(editor.render(), "保存").props.onPress();
+  assert.equal(shortcut().props.disabled, true);
+  finish();
+  await tick();
+
+  // Reopen editor and click shortcut
+  const fresh = runtime();
+  action(fresh.editor.render(), "编辑 Hermes 配置").props.onPress();
+  assert.deepEqual(fresh.openedConfigs, ["work"]);
+  assert.equal(nodes(fresh.list.render()).find((node) => typeof node.type === "function"), undefined);
 });
 
 test("头像请求只向本服务器的该档案头像接口附加凭证", () => {

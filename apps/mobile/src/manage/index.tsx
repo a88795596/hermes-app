@@ -5,6 +5,7 @@ import type { useWorkspace } from "../sync/use-workspace";
 import { profileLabel } from "../ui/text";
 import { EmptyState, useTheme, type IconName } from "../ui/theme";
 import { haptic } from "../ui/haptics";
+import { ProfileConfig } from "./config";
 import { ScheduledTasks } from "./cron";
 import { Models } from "./models";
 import { Logs } from "./logs";
@@ -13,11 +14,21 @@ import { Mcp } from "./mcp";
 import { Group, ManagementContext, Row, useManagementCall, type ManageCall } from "./shared";
 
 const pages = {
+  config: { title: "配置文件", summary: "管理配置参数与环境变量", icon: "settings", Screen: ProfileConfig },
   cron: { title: "定时任务", summary: "执行计划与运行记录", icon: "schedule", Screen: ScheduledTasks },
   logs: { title: "日志", summary: "查看 Hermes 日志与设置日志级别", icon: "logs", Screen: Logs },
   skills: { title: "技能", summary: "已安装的技能和 SKILL.md", icon: "skill", Screen: Skills },
   mcp: { title: "MCP 服务器", summary: "管理服务器和工具，测试连接", icon: "mcp", Screen: Mcp },
-} satisfies Record<string, { title: string; summary: string; icon: IconName; Screen: (props: { call: ManageCall }) => React.JSX.Element }>;
+} satisfies Record<string, {
+  title: string;
+  summary: string;
+  icon: IconName;
+  Screen: (props: {
+    call: ManageCall;
+    profileSelector?: ReactNode;
+    onOpenPage?: (page: "models" | "mcp", options?: { view?: "keys" }) => void;
+  }) => React.JSX.Element;
+}>;
 
 export type ManagementPage = keyof typeof pages | "models";
 
@@ -51,20 +62,29 @@ export function ManagementMenu({ profiles, profile, onProfile, onOpen }: {
   </>;
 }
 
-export function ManagementScreen({ page, profile, request, onBack, onTabVisibilityChange, sessionSettings, profileSelector, onRequestBackChange }: {
+export function ManagementScreen({
+  page, profile, request, onBack, onTabVisibilityChange, sessionSettings, profileSelector, onRequestBackChange, initialView, onOpenPage,
+}: {
   page: ManagementPage; profile: Profile; request: ReturnType<typeof useWorkspace>["call"];
   onBack: () => void; onTabVisibilityChange?: (visible: boolean) => void;
   sessionSettings?: ReactNode; profileSelector?: ReactNode;
   onRequestBackChange?: (handler: (() => void) | undefined) => void;
+  initialView?: "keys";
+  onOpenPage?: (page: ManagementPage, options?: { view?: "keys" }) => void;
 }) {
-  const Screen = page === "models" ? Models : pages[page].Screen;
   const call = useManagementCall(request, profile.profile_id);
 
   const context = useMemo(() => ({ label: profileLabel(profile), onBack, onTabVisibilityChange, onRequestBackChange }),
     [profile, onBack, onTabVisibilityChange, onRequestBackChange]);
   useEffect(() => () => onTabVisibilityChange?.(true), [onTabVisibilityChange]);
+  if (page === "models") {
+    return <ManagementContext.Provider value={context}>
+      <Models call={call} sessionSettings={sessionSettings} profileSelector={profileSelector} initialView={initialView} />
+    </ManagementContext.Provider>;
+  }
+  const Screen = pages[page].Screen;
   return <ManagementContext.Provider value={context}>
-    <Screen call={call} sessionSettings={sessionSettings} profileSelector={profileSelector} />
+    <Screen call={call} profileSelector={profileSelector} onOpenPage={onOpenPage} />
   </ManagementContext.Provider>;
 }
 

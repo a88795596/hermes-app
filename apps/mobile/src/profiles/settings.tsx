@@ -15,9 +15,10 @@ interface Props {
   profiles: Profile[];
   session: Session;
   onSave: (id: string, update: ProfilePreferencesUpdate) => Promise<void>;
+  onOpenConfig?: (profileId: string) => void;
 }
 
-export function ProfileSettings({ profiles, session, onSave }: Props) {
+export function ProfileSettings({ profiles, session, onSave, onOpenConfig }: Props) {
   const [selectedId, setSelectedId] = useState<string>();
   const selected = profiles.find((profile) => profile.profile_id === selectedId);
   return <>
@@ -26,12 +27,13 @@ export function ProfileSettings({ profiles, session, onSave }: Props) {
         leading={<ProfileAvatar profile={profile} session={session} />} trailing="chevron" selected={false} disabled={false}
         onPress={() => setSelectedId(profile.profile_id)} />
     ))}
-    {selected && <ProfileEditor key={selected.profile_id} profile={selected} session={session} onSave={onSave} onClose={() => setSelectedId(undefined)} />}
+    {selected && <ProfileEditor key={selected.profile_id} profile={selected} session={session} onSave={onSave}
+      onOpenConfig={onOpenConfig} onClose={() => setSelectedId(undefined)} />}
   </>;
 }
 
-function ProfileEditor({ profile, session, onSave, onClose }: Pick<Props, "session" | "onSave"> & { profile: Profile; onClose: () => void }) {
-  const { styles } = useTheme();
+function ProfileEditor({ profile, session, onSave, onOpenConfig, onClose }: Pick<Props, "session" | "onSave" | "onOpenConfig"> & { profile: Profile; onClose: () => void }) {
+  const { colors, styles } = useTheme();
   const [initial] = useState(profile);
   const [alias, setAlias] = useState(initial.alias ?? "");
   const [isDefault, setDefault] = useState(initial.is_default === true);
@@ -90,6 +92,12 @@ function ProfileEditor({ profile, session, onSave, onClose }: Pick<Props, "sessi
       <Toggle label="首页默认选中" value={isDefault} onChange={setDefault} disabled={!!busy} />
       {error && <Notice>{error}</Notice>}
       <Action title={busy === "save" ? "保存中…" : "保存"} primary disabled={!!busy || !changed} onPress={() => void save()} />
+      {onOpenConfig && <View style={[layout.configAction, { borderTopColor: colors.edge }]}>
+        <Action icon="settings" title="编辑 Hermes 配置" disabled={!!busy} onPress={() => {
+          onClose();
+          onOpenConfig(profile.profile_id);
+        }} />
+      </View>}
     </ScrollView>
   </ComposerSheet>;
 }
@@ -98,4 +106,5 @@ const layout = StyleSheet.create({
   form: { gap: 18, paddingBottom: 12 },
   avatar: { alignItems: "center", gap: 12 },
   preview: { width: 88, height: 88, borderRadius: 44 },
+  configAction: { borderTopWidth: StyleSheet.hairlineWidth, paddingTop: 14 },
 });

@@ -25,14 +25,14 @@ const taskIcons = new Map<string, IconName>([
   ["vision", "photo"], ["compression", "layers"], ["title_generation", "logs"], ["review", "shield"],
 ]);
 
-export function Models({ call, sessionSettings, profileSelector }: {
-  call: ManageCall; sessionSettings?: ReactNode; profileSelector?: ReactNode;
+export function Models({ call, sessionSettings, profileSelector, initialView }: {
+  call: ManageCall; sessionSettings?: ReactNode; profileSelector?: ReactNode; initialView?: "keys";
 }) {
   const { styles } = useTheme();
   const { label } = useManagementContext();
   const assignments = useManagementData<{ main: Assignment; tasks: Assignment[] }>(call, "model.list");
   const [editing, edit] = useState<Assignment>();
-  const [credentials, showCredentials] = useState(false);
+  const [credentials, showCredentials] = useState(initialView === "keys");
   const [message, setMessage] = useState<string>();
   if (editing) return <ModelForm call={call} current={editing} onClose={() => edit(undefined)} onSave={async () => {
     edit(undefined);
