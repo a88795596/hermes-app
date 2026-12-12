@@ -4,7 +4,7 @@ import type { Command, CommandResult, Control, Message, ModelRequest, NativeComm
 import type { Store } from "./store.js";
 import { invalid, missing } from "./validation.js";
 
-interface TopicRow {
+export interface TopicRow {
   id: string;
   profile_ref: string;
   title: string;
@@ -134,14 +134,14 @@ export function topicHistory(store: Store, id: string, refs: Set<string>, cursor
   const [topic, position, ...extra] = Buffer.from(cursor, "base64url").toString().split(":");
   if (topic !== id || extra.length || !/^[1-9]\d{0,18}$/.test(position ?? "")
     || BigInt(position) > 9223372036854775807n) invalid("会话历史游标无效。");
-  return store.transaction(async (db) => {
+  return store.snapshot(async (db) => {
     await topicRow(db, id, refs);
     return messagePage(db, id, position);
   });
 }
 
 export function detail(store: Store, id: string, refs: Set<string>, recent = false): Promise<TopicDetail> {
-  return store.transaction(async (db) => {
+  return store.snapshot(async (db) => {
     const row = await topicRow(db, id, refs);
     const controls = await db.query<{ data: Control }>("SELECT data FROM controls WHERE topic_id = $1 ORDER BY position", [id]);
     const base = { topic: topicData(row), controls: controls.rows.map(({ data }) => data) };

@@ -59,7 +59,12 @@ test("接收文件持久保存、按配置档案关联，并支持鉴权下载�
     assert.equal(first.statusCode, 200);
     const attachment: Attachment = { attachment_id: attachmentId, name: upload.name, mime: upload.mime, size: upload.size };
     assert.deepEqual(first.json().data, attachment);
+    const source = async () => (await database.query(`SELECT source FROM ${schema}.received_attachments WHERE id = $1`, [attachmentId])).rows[0].source;
+    assert.equal(await source(), "delivery");
     assert.deepEqual((await put(upload, "connector-secret")).json().data, attachment);
+    assert.equal(await source(), null);
+    assert.deepEqual((await put(upload)).json().data, attachment);
+    assert.equal(await source(), null);
     assert.equal((await put({ ...upload, profile_ref: "default" })).statusCode, 409);
     assert.equal((await put({ ...upload, name: "不同文件.html" })).statusCode, 409);
     assert.equal((await put({ ...upload, content_base64: Buffer.alloc(content.length, "x").toString("base64") })).statusCode, 409);

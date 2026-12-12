@@ -173,6 +173,8 @@ hermes --profile work mobile-queue list
 
 队列默认放在 Hermes 配置档案数据目录下的 `mobile-delivery/queue.sqlite3`。可通过 `HERMES_MOBILE_SPOOL_PATH` 指定 Hermes 容器内的绝对路径。队列目录和文件仅供运行 Hermes 的用户访问。Docker 部署将队列保存在 Hermes 自己的持久卷即可。
 
+使用 `python3 -m hermes_mobile_delivery.maintenance --queue "$HERMES_MOBILE_SPOOL_PATH" --profile default` 可只读查看容量和清理候选项。默认保留 30 天，只有加 `--apply` 才会删除过期的取消项。失败项还需要 `--include-failed`，删除后无法重试。参阅[清理和附件回执操作](../../docs/operations.md)。
+
 原有队列可直接升级，插件保留旧投递表结构，新增关联表保存会话目标和调度状态；旧记录仍投递收件箱。升级时先确保新版 BFF 可用，暂停定向消息生产，停止所有仍运行旧代码的 Gateway/消费者，再更新插件及相关运行环境并重启 Gateway。确认消费者已加载新版后，恢复定向发送。只替换磁盘上的插件或 reload handlers 不代表长驻消费者已换版。旧消费者不识别会话目标和失败状态，混用会导致误投或重新处理隔离项；仍有附件、会话投递或隔离记录时不要降级插件。
 
 ## 从共享队列升级

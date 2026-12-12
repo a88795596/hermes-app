@@ -1,3 +1,4 @@
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import base64
 import json
@@ -130,13 +131,13 @@ class InboxDeliveryTest(unittest.TestCase):
             self.assertEqual(self.requests[-1][2], {"delivery_id": delivery_id, "profile_ref": "work", "text": "",
                 "attachments": [{"attachment_id": upload_path.rsplit("/", 1)[1], "name": "报告.md",
                                  "mime": "text/markdown", "size": 15}]})
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM attachments").fetchone()[0], 0)
 
     def test_session_target_survives_file_retry_and_legacy_queue_stays_inbox(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "queue.sqlite3"
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 db.execute("CREATE TABLE deliveries (delivery_id TEXT PRIMARY KEY, profile_ref TEXT NOT NULL, text TEXT NOT NULL)")
                 db.execute("INSERT INTO deliveries VALUES (?, ?, ?)", (self.delivery_id, "work", "旧消息"))
             path.chmod(0o600)
@@ -157,7 +158,7 @@ class InboxDeliveryTest(unittest.TestCase):
                 self.assertEqual(request[2]["delivery_id"], targeted_id)
                 self.assertEqual(request[2]["session_id"], "mobile_session-1")
                 self.assertEqual(request[2], self.requests[1][2])
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM delivery_sessions").fetchone()[0], 0)
 
     def test_upload_failure_or_invalid_receipt_never_posts_or_acknowledges_delivery(self):
@@ -231,7 +232,7 @@ class InboxDeliveryTest(unittest.TestCase):
     def test_original_text_queue_remains_readable_when_attachments_are_added(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "queue.sqlite3"
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 db.execute("CREATE TABLE deliveries (delivery_id TEXT PRIMARY KEY, profile_ref TEXT NOT NULL, text TEXT NOT NULL)")
                 db.execute("INSERT INTO deliveries VALUES (?, ?, ?)", (self.delivery_id, "work", "旧消息"))
             path.chmod(0o600)

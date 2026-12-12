@@ -1,17 +1,22 @@
 import { randomUUID } from "node:crypto";
 import { COMPRESSION_TIMEOUT_MS, compressionCommand, managementOperations, managementTimeout, MAX_ATTACHMENTS } from "@hermes-mobile/protocol";
-import type { BridgeFrame, Command, ManagementRequest, ManagementResult, TopicQuery, TopicQueryResult } from "@hermes-mobile/protocol";
+import type { BridgeFrame, Command, ConnectorFrame, ManagementRequest, ManagementResult, TopicQuery, TopicQueryResult } from "@hermes-mobile/protocol";
 import type { FastifyInstance } from "fastify";
 import type { WebSocket } from "ws";
 import { matchesToken, readBearer } from "./auth.js";
 import { connectorFrame } from "./connector-frame.js";
+import { frameFailure } from "./diagnostics.js";
+import { WatchReplay, watchRoutes } from "./watch-replay.js";
 import { applyDelivery, applyEvent, applyResult } from "./ingress.js";
 import type { Store } from "./store.js";
 import { ApiError, invalid, missing, record, uuid } from "./validation.js";
 
 export function registerBridge(api: FastifyInstance, store: Store, refs: Set<string>, secret: string, changed: (topicId?: string) => void) {
   type ManagementCall = Omit<ManagementRequest, "type" | "request_id">;
+  let focusedTopic: string | undefined;
   let active: {
+    watches: WatchReplay;
+    lastPong: number;
     socket: WebSocket;
     reasoning: boolean;
     nativeCommands: boolean;
@@ -50,7 +55,6 @@ export function registerBridge(api: FastifyInstance, store: Store, refs: Set<str
     }
     const sent = new Map<string, number>(); // Receipt deadlines, independent of WebSocket liveness.
     const sessions = new Map<string, string>();
-    const watches = new Set<string>();
     const reasoning = request.headers["x-hermes-mobile-reasoning"] === "1";
     const nativeCommands = request.headers["x-hermes-mobile-native-commands"] === "1";
     const attachments = request.headers["x-hermes-mobile-attachments"] === "1";
@@ -75,12 +79,12 @@ export function registerBridge(api: FastifyInstance, store: Store, refs: Set<str
       socket.send(JSON.stringify(frame));
       return true;
     };
-    const run = (task: () => Promise<void>) => {
+    const run = (task: () => Promise<void>, frame?: () => ConnectorFrame | undefined) => {
       serial = serial.then(async () => {
         if (isCurrent()) await task();
       }).catch((error: unknown) => {
         const rejected = error instanceof SyntaxError || error instanceof ApiError;
-        api.log.warn({ code: rejected && error instanceof ApiError ? error.code : "CONNECTOR_FRAME_FAILED" }, "处理连接器消息帧失败");
+        api.log.warn(frameFailure(error, frame?.()), "处理连接器消息帧失败");
         socket.close(rejected ? 1008 : 1011, rejected ? "连接器消息帧无效" : "处理连接器消息失败");
       });
     };
@@ -103,7 +107,10 @@ export function registerBridge(api: FastifyInstance, store: Store, refs: Set<str
               if (sent.has(payload.command_id)) continue;
               if (!reasoning && (payload.kind === "select_reasoning" || (payload.kind === "submit" && reasoning_required))) continue;
               if (!nativeCommands && payload.kind === "native_command") continue;
-              if (payload.session_id && sessions.get(payload.topic_id) !== payload.session_id) continue;
+              if (payload.session_id && sessions.get(payload.topic_id) !== payload.session_id) {
+                watches.prioritize(payload.topic_id);
+                continue;
+              }
               if (!attachments && payload.kind === "submit" && payload.body.attachments) continue;
               await store.query("UPDATE commands SET dispatched = true WHERE id = $1 AND NOT dispatched", [payload.command_id]);
               if (send(payload)) {
@@ -172,17 +179,22 @@ export function registerBridge(api: FastifyInstance, store: Store, refs: Set<str
         }
       });
     };
-    active = { socket, reasoning, nativeCommands, attachments, pump, query, nousLogin: request.headers["x-hermes-mobile-nous-login"] === "1",
+    const watches = new WatchReplay(request.headers["x-hermes-mobile-watch-receipts"] === "1", send, sessions, pump);
+    active = { socket, watches, lastPong: Date.now(), reasoning, nativeCommands, attachments, pump, query, nousLogin: request.headers["x-hermes-mobile-nous-login"] === "1",
       manage: request.headers["x-hermes-mobile-management"] === "1" ? manage : undefined };
-    socket.on("pong", () => { alive = true; });
+    socket.on("pong", () => {
+      alive = true;
+      if (active?.socket === socket) active.lastPong = Date.now();
+    });
     const heartbeat = setInterval(() => {
-      if (!alive || [...sent.values()].some((deadline) => Date.now() > deadline)) return socket.terminate();
+      if (!alive || watches.expired(Date.now()) || [...sent.values()].some((deadline) => Date.now() > deadline)) return socket.terminate();
       alive = false;
       if (isCurrent()) socket.ping();
     }, 25_000);
     heartbeat.unref();
     socket.once("close", () => {
       clearInterval(heartbeat);
+      watches.close();
       for (const query of queries.values()) query.finish();
       for (const finish of management.values()) finish();
       if (active?.socket === socket) {
@@ -198,9 +210,11 @@ export function registerBridge(api: FastifyInstance, store: Store, refs: Set<str
       }
       queuedFrames += 1;
       if (queuedFrames === 32) socket.pause();
+      let validated: ConnectorFrame | undefined;
       run(async () => {
         try {
           const frame = connectorFrame(JSON.parse(raw.toString()));
+          validated = frame;
           if (frame.type === "topic_query_result") {
             const query = queries.get(frame.request_id);
             if (!query) return;
@@ -209,7 +223,7 @@ export function registerBridge(api: FastifyInstance, store: Store, refs: Set<str
           } else if (frame.type === "management_result") {
             management.get(frame.request_id)?.(frame);
           } else if (frame.type === "command_result") {
-            if (watches.delete(frame.command_id)) return;
+            if (watches.complete(frame.command_id)) return;
             if (!sent.has(frame.command_id)) {
               // 原连接丢失确认回执时，连接器可以重发结果。
               const { rowCount } = await store.query("SELECT id FROM commands WHERE id = $1 AND dispatched", [frame.command_id]);
@@ -229,33 +243,29 @@ export function registerBridge(api: FastifyInstance, store: Store, refs: Set<str
             send({ type: "ack", id: frame.event_id });
             if (applied) changed();
           } else {
-            await store.transaction((db) => applyEvent(db, frame, refs, sessions));
+            const applied = await store.transaction((db) => applyEvent(db, frame, refs, sessions));
             send({ type: "ack", id: frame.event_id });
-            changed(frame.topic_id);
+            if (applied) changed(frame.topic_id);
           }
         } finally {
           queuedFrames -= 1;
           if (queuedFrames === 16 && isCurrent()) socket.resume();
         }
-      });
+      }, () => validated);
     });
     run(async () => {
-      const { rows } = await store.query<{ id: string; profile_ref: string; session_id: string }>(
-        "SELECT id, profile_ref, session_id FROM topics WHERE status = 'ready' AND profile_ref = ANY($1) ORDER BY created_at", [[...refs]],
-      );
-      for (const { id, profile_ref, session_id } of rows) {
-        const commandId = randomUUID();
-        if (send({ type: "command", command_id: commandId, topic_id: id, profile_ref, session_id, kind: "watch", body: {} })) {
-          sessions.set(id, session_id);
-          watches.add(commandId);
-        }
-      }
-      pump();
+      const routes = await watchRoutes(store, refs, focusedTopic);
+      if (isCurrent()) watches.start(routes);
     });
     changed();
   });
 
   return {
+    focus: (id: string) => {
+      focusedTopic = id;
+      active?.watches.prioritize(id);
+    },
+    heartbeatAge: () => active ? Math.max(0, Date.now() - active.lastPong) : null,
     online: () => active !== undefined && active.socket.readyState === active.socket.OPEN,
     reasoningSupported: () => active?.reasoning === true && active.socket.readyState === active.socket.OPEN,
     nativeCommandsSupported: () => active?.nativeCommands === true && active.socket.readyState === active.socket.OPEN,

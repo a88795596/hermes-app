@@ -161,3 +161,15 @@ export async function saveChatFile(name: string, mime: string, body: string) {
   }
   return true;
 }
+
+// Only completed preview files use a 64-character cache key. Transfers and
+// user-selected exports have distinct names and must not be removed here.
+export function previewCache(clear = false) {
+  let size = 0;
+  for (const file of Paths.cache.list()) {
+    if (!(file instanceof File) || !/^received-[0-9a-f]{64}(?:\.[a-z0-9]{1,10})?$/iu.test(file.name) || downloads.has(file.uri)) continue;
+    size += file.size;
+    if (clear) file.delete();
+  }
+  return size;
+}

@@ -1,26 +1,23 @@
 import { createHash } from "node:crypto";
-import { isDeepStrictEqual } from "node:util";
 import {
   isAttachmentMime, isAttachmentName, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_TOTAL_BYTES,
-  type Attachment, type AttachmentReference,
+  type AttachmentReference,
 } from "@hermes-mobile/protocol";
 import type { PoolClient } from "pg";
 import { conflict, invalid, record, string } from "./validation.js";
 
 export type ValidatedUpload = { reference: AttachmentReference; content: Buffer };
 
-export async function storeAttachment(db: PoolClient, id: string, profile: string, { reference, content }: ValidatedUpload) {
+export async function storeAttachment(db: PoolClient, id: string, profile: string, { reference, content }: ValidatedUpload,
+  source: "connector" | "delivery" | "mobile" = "mobile") {
   const { name, mime, size, sha256 } = reference;
   const metadata = { attachment_id: id, name, mime, size };
-  const inserted = await db.query(`INSERT INTO received_attachments (id, profile_ref, metadata, content, sha256)
-    VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`, [id, profile, metadata, content, sha256]);
-  if (!inserted.rowCount) {
-    const { rows: [old] } = await db.query<{ profile_ref: string; metadata: Attachment; sha256: string }>(
-      "SELECT profile_ref, metadata, sha256 FROM received_attachments WHERE id = $1", [id]);
-    if (!old || old.profile_ref !== profile || old.sha256 !== sha256 || !isDeepStrictEqual(old.metadata, metadata)) {
-      conflict("同一个附件 ID 对应不同的文件。");
-    }
-  }
+  const inserted = await db.query(`INSERT INTO received_attachments (id, profile_ref, metadata, content, sha256, source)
+    VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO UPDATE SET uploaded_at = clock_timestamp(),
+      source = CASE WHEN received_attachments.source = excluded.source THEN excluded.source END
+    WHERE received_attachments.profile_ref = excluded.profile_ref AND received_attachments.sha256 = excluded.sha256
+      AND received_attachments.metadata = excluded.metadata`, [id, profile, metadata, content, sha256, source]);
+  if (!inserted.rowCount) conflict("同一个附件 ID 对应不同的文件。");
   return metadata;
 }
 

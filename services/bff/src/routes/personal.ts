@@ -5,7 +5,10 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { WebSocket } from "ws";
 import { submissionAttachments } from "../attachments.js";
 import { deviceAuth, matchesToken, readBearer } from "../auth.js";
+import { sqlState } from "../diagnostics.js";
 import { registerBridge } from "../bridge.js";
+import { registerReadinessRoutes } from "./health.js";
+import { registerDirectoryRoutes } from "./directory.js";
 import { deliveryNotice } from "../connector-frame.js";
 import { applyInboxDelivery } from "../ingress.js";
 import { createTopic, findProfile, interrupt, requestModel, requestNativeCommand, requestReasoning, respond, setTopicArchived, submit } from "../mutations.js";
@@ -62,6 +65,8 @@ export function registerPersonalRoutes(api: FastifyInstance, store: Store, confi
     }
   };
   const bridge = registerBridge(api, store, refs, config.connectorToken, changed);
+  registerReadinessRoutes(api, store, bridge, authenticate);
+  registerDirectoryRoutes(api, store, refs, authenticate);
   registerPushRoutes(api, store, authenticate);
   registerReceivedAttachments(api, store, refs, config, authenticate);
   registerProfilePreferences(api, store, refs, config, authenticate, changed);
@@ -76,7 +81,7 @@ export function registerPersonalRoutes(api: FastifyInstance, store: Store, confi
       code: "BODY_TOO_LARGE", message: "发送内容超出服务器大小限制。", retryable: false,
     }, request_id: request.id });
     const rejected = status >= 400 && status < 500;
-    if (!rejected) api.log.error({ request_id: request.id }, "处理请求失败");
+    if (!rejected) api.log.error({ request_id: request.id, sqlstate: sqlState(error) }, "处理请求失败");
     return reply.code(rejected ? status : 500).send({ error: {
       code: rejected ? "BAD_REQUEST" : "INTERNAL_ERROR",
       message: rejected ? "请求无效。" : "无法完成请求。",
@@ -113,6 +118,7 @@ export function registerPersonalRoutes(api: FastifyInstance, store: Store, confi
     return success(request, await bridge.manage({ profile_ref, operation, input: input === undefined ? {} : record(input) }));
   });
   api.get(`${prefix}/status`, requireDevice, (request) => success(request, {
+    directory_v2: true,
     connector_online: bridge.online(), reasoning_supported: bridge.reasoningSupported(), attachments_supported: bridge.attachmentsSupported(),
     native_commands_supported: bridge.nativeCommandsSupported(),
     ...(bridge.nousLoginSupported() && { nous_login_supported: true }),
@@ -128,7 +134,9 @@ export function registerPersonalRoutes(api: FastifyInstance, store: Store, confi
     const id = pathId(request);
     const { recent } = record(request.query);
     if (recent !== undefined && recent !== "1") invalid("recent 必须为 1。");
-    return success(request, await detail(store, id, refs, recent === "1"));
+    const result = await detail(store, id, refs, recent === "1");
+    bridge.focus(id);
+    return success(request, result);
   });
   api.get(`${prefix}/topics/:id/history`, requireDevice, async (request) => {
     const { before } = record(request.query);

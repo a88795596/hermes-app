@@ -22,6 +22,12 @@ function memoryCache() {
     async set(key, value) { values.set(key, structuredClone(value)); },
     async list(prefix) { return [...values].filter(([key]) => key.startsWith(prefix)).map(([, value]) => structuredClone(value)); },
     async addToSet(prefix, members) { for (const member of members) values.set(prefix + member, member); },
+    async batch(entries) {
+      for (const [key, value] of entries) {
+        if (value === undefined) values.delete(key);
+        else values.set(key, structuredClone(value));
+      }
+    },
     async remove(key) { values.delete(key); },
     async clear() { values.clear(); },
     async close() {},
@@ -63,15 +69,20 @@ async function workspace(cache, submit, messages = [], options = {}) {
     if (path === "/profiles") return options.profiles ? options.profiles() : [];
     if (path === "/topics?include_archived=true") return options.topics ? options.topics() : [topic];
     if (path === "/inbox") return options.inbox ? options.inbox() : [];
-    if (path === "/status") return { connector_online: true };
+    if (path === "/status") return { connector_online: true, ...options.features };
     if (path === "/ws-tickets") return { ticket: "live-ticket" };
     const status = path.match(/^\/topics\/([^/]+)\/status$/);
     if (status) return options.status ? options.status(status[1], requestOptions) : { activity: "idle" };
+    if (selectedTopic && path === `/topics/${selectedTopic}?recent=1`) {
+      options.recent?.(selectedTopic);
+      return { topic: { ...topic, ...options.topicDetail?.(), topic_id: selectedTopic },
+        messages: structuredClone(messages.slice(-40)), controls: [], history_cursor: messages.length > 40 ? "older" : null };
+    }
     if (path === `/topics/${selectedTopic}`) return { topic: { ...topic, ...options.topicDetail?.(), topic_id: selectedTopic }, messages: structuredClone(messages), controls: [] };
     return submit(path, requestOptions);
   };
   // The live transport stays idle; explicit refresh exercises the real recovery path.
-  class Socket { static OPEN = 1; readyState = 1; close() {} }
+  class Socket { static OPEN = 1; readyState = 1; constructor() { options.socket?.(this); } close() {} }
   new Function("exports", "require", "WebSocket", "setInterval", "clearInterval", "setTimeout", "clearTimeout", source)(
     exports, (name) => {
       if (name === "react") return react;
@@ -90,7 +101,17 @@ async function workspace(cache, submit, messages = [], options = {}) {
         });
         return selection;
       }
-      if (name === "./api") return { ApiError, request };
+      const api = { ApiError, request, isPermanentApiFailure: (failure) => failure instanceof ApiError && !failure.retryable && failure.status !== 429 };
+      if (name === "./api") return api;
+      if (["./drafts", "./directory", "./outbox", "./live-sync"].includes(name)) {
+        const module = {};
+        new Function("exports", "require", "WebSocket", "setInterval", "clearInterval", "setTimeout", "clearTimeout",
+          ts.transpileModule(readFileSync(require.resolve(`../src/sync/${name}.ts`), "utf8"), {
+            compilerOptions: { module: ts.ModuleKind.CommonJS },
+          }).outputText)(module, (dependency) => dependency === "./api" ? api : require(dependency), Socket, () => 1, () => {},
+            (callback, ms) => { timers.set(++timerId, { callback, ms }); return timerId; }, (id) => timers.delete(id));
+        return module;
+      }
       throw new Error(`Unexpected dependency: ${name}`);
     }, Socket, () => 1, () => {}, (callback, ms) => { timers.set(++timerId, { callback, ms }); return timerId; }, (id) => timers.delete(id),
   );
@@ -110,8 +131,13 @@ async function workspace(cache, submit, messages = [], options = {}) {
   render();
   await settle();
   return { get current() { return current; }, settle, close: () => cleanup.forEach((dispose) => dispose?.()),
+    get delays() { return [...timers.values()].map(({ ms }) => ms); },
+    async syncNotice() {
+      for (const [id, timer] of [...timers]) if (timer.ms === 200) { timers.delete(id); timer.callback(); }
+      await settle();
+    },
     async pollStatus() {
-      for (const [id, timer] of [...timers]) if (timer.ms === 3000) { timers.delete(id); timer.callback(); }
+      for (const [id, timer] of [...timers]) if (timer.ms === 3000 || timer.ms === 15_000) { timers.delete(id); timer.callback(); }
       await settle();
     },
     async pollCompression() {
@@ -619,7 +645,7 @@ test("原生命令结束后重新加载服务端会话投影并更新本地缓�
   await app.current.requestNativeCommand("topic", "undo-request", "/undo", new AbortController().signal);
   await app.settle();
   assert.deepEqual(app.current.detail.messages, []);
-  assert.deepEqual((await cache.list("topic:"))[0].messages, []);
+  assert.deepEqual((await cache.list("recent-topic:"))[0].messages, []);
 });
 
 test("后台子任务仍执行时独立更新会话状态，不触发下拉刷新或改写已完成消息", async (t) => {
@@ -891,7 +917,7 @@ test("发送响应丢失后重启仍用同一请求，投影落盘前不删除�
   await resumed.current.refresh();
   await resumed.settle();
   assert.deepEqual(await cache.list("pending:"), []);
-  assert.equal((await cache.get("topic:topic")).messages[0].submission_id, "supplemental-id");
+  assert.equal((await cache.get("recent-topic:topic")).messages[0].submission_id, "supplemental-id");
   assert.equal(requests.length, 3);
   for (const item of requests) assert.deepEqual(item, {
     path: "/topics/topic/submissions", body: { submission_id: "supplemental-id", text: "加上预算" },
@@ -984,4 +1010,222 @@ test("保存回执不能覆盖插件或另一设备刚刚写入的新头像和�
   await app.settle();
   assert.deepEqual(app.current.profiles, latest);
   assert.deepEqual((await cache.get("directory")).profiles, latest);
+});
+
+test("按话题保存文本与附件，退后台立即写盘，冷启动按需恢复附件且不自动发送", async (t) => {
+  const cache = memoryCache();
+  const files = [{ name: "draft.txt", mime: "text/plain", content_base64: "QQ==" }];
+  const app = await workspace(cache, assert.fail);
+  app.current.changeDraft("topic", { files });
+  await app.settle();
+  app.current.changeDraft("topic", { text: "保留文字" });
+  app.current.changeDraft("local", { text: "新话题" }, "profile");
+  assert.ok(app.delays.includes(250));
+  assert.equal(await cache.get("draft:local"), undefined);
+  await app.appState("background");
+  assert.equal((await cache.get("draft:local")).text, "新话题");
+  assert.deepEqual(await cache.get("draft-files:topic"), files);
+  assert.equal((await cache.get("draft:topic")).files, undefined);
+  app.close();
+  const next = await workspace(cache, assert.fail, [], { topicId: null });
+  t.after(next.close);
+  assert.equal(next.current.draftItems.local.profile_id, "profile");
+  assert.equal(next.current.draftItems.topic.text, "保留文字");
+  assert.equal(next.current.draftAttachments.topic, undefined);
+  await next.selectTopic("topic");
+  assert.deepEqual(next.current.draftAttachments.topic, files);
+  assert.equal(next.current.pending.length, 0);
+  next.current.changeDraft("topic", { files: [], text: "" });
+  await next.settle();
+  assert.equal(await cache.get("draft:topic"), undefined);
+  assert.equal(await cache.get("draft-files:topic"), undefined);
+  assert.equal(next.current.draftItems.local.text, "新话题");
+});
+
+test("入队失败保留原草稿，明确拒绝的消息可连同附件移回草稿再编辑", async (t) => {
+  const cache = memoryCache();
+  const item = { ...supplemental, attachments: [{ name: "doc.md", content_base64: "QQ==" }] };
+  let attempts = 0;
+  const app = await workspace(cache, async () => { attempts++; throw new ApiError(422, "INVALID", "格式不对", false); });
+  app.current.changeDraft("topic", { text: item.text, files: item.attachments });
+  await app.settle();
+  const write = cache.batch;
+  cache.batch = async () => { throw new Error("磁盘已满"); };
+  await assert.rejects(app.current.enqueue(item), /磁盘已满/);
+  assert.equal((await cache.get("draft:topic")).text, item.text);
+  assert.deepEqual(app.current.draftAttachments.topic, item.attachments);
+  cache.batch = write;
+  await app.current.enqueue(item);
+  await app.settle();
+  assert.equal(await cache.get("draft:topic"), undefined);
+  assert.equal(await cache.get("draft-files:topic"), undefined);
+  assert.equal(app.current.pending[0].error, "格式不对");
+  await assert.rejects(app.current.editPending(item), /明确拒绝/);
+  await app.current.editPending(app.current.pending[0]);
+  await app.settle();
+  assert.equal(app.current.pending.length, 0);
+  assert.deepEqual(await cache.list("pending:"), []);
+  app.close();
+  const next = await workspace(cache, assert.fail);
+  t.after(next.close);
+  assert.equal(next.current.draftItems.topic.text, item.text);
+  assert.deepEqual(next.current.draftAttachments.topic, item.attachments);
+  assert.equal(attempts, 1);
+});
+
+test("普通会话只取最近 40 条并复用离线历史，窗口外提交须持久化回执才移除", async (t) => {
+  const cache = memoryCache();
+  const messages = Array.from({ length: 43 }, (_, i) => ({ message_id: "m" + i, role: "assistant", text: String(i), status: "final" }));
+  const receipt = { ...messages[0], role: "user", submission_id: supplemental.submission_id };
+  messages[0] = receipt;
+  let confirmed = false, offline = false;
+  const request = async (path) => {
+    if (path === "/directory") return { profiles: [], topics: [topic], archived_ids: [], inbox_index: [] };
+    if (path === "/topics/topic/submissions") return receipt;
+    if (path === "/topics/topic/submissions/supplemental-id") return confirmed ? receipt : messages[1];
+    if (path === "/topics/topic/history?before=older") {
+      if (offline) throw new Error("断网");
+      return { messages: messages.slice(0, 3), next_cursor: null };
+    }
+    assert.fail(path);
+  };
+  const mount = () => workspace(cache, request, messages, { features: { directory_v2: true } });
+  const app = await mount();
+  assert.equal(app.current.detail.messages.length, 40);
+  await app.current.enqueue(supplemental);
+  await app.settle();
+  assert.equal(app.current.pending.length, 1);
+  confirmed = true;
+  await app.current.refresh();
+  await app.settle();
+  assert.equal(app.current.pending.length, 0);
+  assert.deepEqual(await cache.get("submission-receipt:supplemental-id"), receipt);
+  assert.equal(await cache.get("topic:topic"), undefined);
+  await app.current.loadOlderHistory("topic");
+  await app.settle();
+  assert.deepEqual((await app.current.readFullTopic("topic")).messages, messages);
+  app.close();
+  offline = true;
+  const restored = await mount();
+  t.after(restored.close);
+  await restored.current.loadOlderHistory("topic");
+  await restored.settle();
+  assert.deepEqual(restored.current.historyByTopic.topic.messages, messages.slice(0, 3));
+});
+
+test("目录只需索引即可跨页标记已读，置顶随设备恢复，状态查询按活跃程度降频", async (t) => {
+  const cache = memoryCache();
+  const inbox_index = Array.from({ length: 92 }, (_, i) => ({ inbox_id: "i" + i, profile_id: i < 90 ? "one" : "two" }));
+  let activity = "idle";
+  const request = async (path) => {
+    if (path === "/directory") return { profiles: [], topics: [topic], archived_ids: ["old"], inbox_index };
+    if (path === "/inbox/i91") return { ...inbox_index[91], text: "完整正文" };
+    assert.fail(path);
+  };
+  const mount = () => workspace(cache, request, [], { features: { directory_v2: true }, status: () => ({ activity }) });
+  const app = await mount();
+  assert.equal(app.current.inbox.length, 0);
+  assert.equal(app.current.unreadInboxIds.size, 92);
+  assert.equal((await app.current.readInboxItem("i91")).text, "完整正文");
+  await app.current.markInboxRead(app.current.inboxIndex.filter((item) => item.profile_id === "one").map((item) => item.inbox_id));
+  await app.current.togglePin("topic");
+  assert.ok(app.delays.includes(15_000));
+  activity = "running";
+  await app.pollStatus();
+  assert.ok(app.delays.includes(3000));
+  await app.appState("background");
+  assert.ok(!app.delays.includes(3000));
+  app.close();
+  const restored = await mount();
+  t.after(restored.close);
+  assert.deepEqual([...restored.current.unreadInboxIds], ["i90", "i91"]);
+  assert.deepEqual(restored.current.pinned, ["topic"]);
+  await restored.current.togglePin("topic");
+  await restored.settle();
+  assert.deepEqual(restored.current.pinned, []);
+});
+
+test("当前会话只收详情，后台完成合并刷新一次并只提醒一次", async (t) => {
+  let socket, rows = [{ ...topic, topic_id: "other", activity: "running", last_submission_id: "s1" }];
+  let full = 0, partial = 0, detail = 0;
+  const app = await workspace(memoryCache(), async (path) => {
+    if (path === "/directory") { full++; return { profiles: [], topics: [topic, ...rows], archived_ids: [], inbox_index: [] }; }
+    if (path === "/directory/topics") { partial++; return [topic, ...rows]; }
+    assert.fail(path);
+  }, [], { features: { directory_v2: true }, socket: (value) => { socket = value; }, recent: () => { detail++; } });
+  t.after(app.close);
+  const change = (id) => socket.onmessage({ data: JSON.stringify({ type: "changed", topic_id: id }) });
+  const initial = detail;
+  assert.equal(app.current.completion, undefined);
+  change("topic");
+  await app.syncNotice();
+  assert.equal(detail, initial + 1);
+  assert.equal(partial, 0);
+  rows = [{ ...rows[0], activity: "completed" }];
+  change("other");
+  change("other");
+  await app.syncNotice();
+  assert.equal(full, 1);
+  assert.equal(partial, 1);
+  assert.equal(detail, initial + 1);
+  assert.equal(app.current.completion.topic_id, "other");
+  app.current.dismissCompletion();
+  change("other");
+  await app.syncNotice();
+  assert.equal(app.current.completion, undefined);
+});
+
+test("通知目标在首屏时不取全量，旧消息仍能准确打开", async (t) => {
+  const cache = memoryCache();
+  const messages = Array.from({ length: 100 }, (_, i) => ({ message_id: "m" + i, role: "assistant", text: String(i), status: "final" }));
+  const app = await workspace(cache, assert.fail, messages);
+  t.after(app.close);
+  const signal = new AbortController().signal;
+  const latest = await app.current.readNotificationTopic("topic", signal, "m99");
+  assert.equal(latest.messages.length, 40);
+  assert.equal(await cache.get("topic:topic"), undefined);
+  const old = await app.current.readNotificationTopic("topic", signal, "m2");
+  assert.equal(old.messages[2].message_id, "m2");
+  await app.current.refresh();
+  await app.settle();
+  assert.equal(app.current.historyByTopic.topic.messages.length, 60);
+});
+
+test("附件读取失败仍可找回草稿文字，重试成功后解除等待", async (t) => {
+  const cache = memoryCache();
+  await cache.set("draft:topic", { topic_id: "topic", text: "文字", fileKey: "draft-files:topic" });
+  const app = await workspace(cache, assert.fail);
+  t.after(app.close);
+  assert.equal(app.current.missingDraftFiles, true);
+  assert.equal(app.current.draftItems.topic.text, "文字");
+  const files = [{ name: "a.txt", content_base64: "QQ==" }];
+  await cache.set("draft-files:topic", files);
+  await app.current.restoreDraftFiles("topic");
+  await app.settle();
+  assert.deepEqual(app.current.draftAttachments.topic, files);
+  assert.equal(app.current.draftLoading, false);
+});
+
+test("慢速写盘完成时，不清除发送后继续输入的新内容和引用附件", async (t) => {
+  const cache = memoryCache();
+  const files = [{ name: "a.txt", content_base64: "QQ==" }];
+  const app = await workspace(cache, assert.fail);
+  t.after(app.close);
+  app.current.changeDraft("topic", { text: supplemental.text, files });
+  await app.appState("background");
+  const write = cache.batch;
+  let release;
+  cache.batch = async (rows) => {
+    if (rows[0][0].startsWith("pending:")) await new Promise((resolve) => { release = resolve; });
+    await write(rows);
+  };
+  const saving = app.current.enqueue({ ...supplemental, attachments: files });
+  await app.settle();
+  app.current.changeDraft("topic", { text: "下一条消息" });
+  release();
+  await saving;
+  await app.settle();
+  assert.equal((await cache.get("draft:topic")).text, "下一条消息");
+  assert.deepEqual(await cache.get("draft-files:topic"), files);
+  assert.equal((await cache.list("pending:")).length, 1);
 });

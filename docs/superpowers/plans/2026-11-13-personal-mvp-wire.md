@@ -1,6 +1,6 @@
 # Hermes 移动端个人版联调约定
 
-首个可运行版本沿用 iOS／Android → Fastify BFF ← 出站连接器 → Hermes 网关。PostgreSQL 持久化云端数据，手机 SQLite 保存缓存与待发文本，连接器的 SQLite 保存命令结果。个人版 BFF 使用单账户和管理员配对令牌，按设备发放和撤销不透明会话凭据。移动端通过 WSS 接收变更通知，再通过 HTTP 拉取完整话题。应用回到前台或 WebSocket 重新连接时也会补拉。
+首个可运行版本沿用 iOS／Android → Fastify BFF ← 出站连接器 → Hermes 网关。PostgreSQL 持久化云端数据，手机 SQLite 保存缓存与待发文本，连接器的 SQLite 保存命令结果。个人版 BFF 使用单账户和管理员配对令牌，按设备发放和撤销不透明会话凭据。移动端通过 WSS 接收变更通知，再通过 HTTP 拉取目录和话题最近页。应用回到前台或 WebSocket 重新连接时也会补拉。
 
 以下 TypeScript 类型由 `@hermes-mobile/protocol` 导出，所有字段使用下划线命名法。UUID 由发起方生成并保持不变。上游标识按不透明字符串原样保存。
 
@@ -15,11 +15,19 @@
 | GET /profiles | `Profile[]`，通过 BFF 的 `HERMES_PROFILES` 配置。值为逗号分隔的真实配置档案名称，默认为 `default` |
 | PUT /profiles/:id/preferences | `{alias?:string\|null,avatar?:AttachmentUpload\|null,is_default?:boolean}` → 更新后的全部 `Profile[]`，省略字段保持原值 |
 | GET /profiles/:id/avatar?v=… | 当前头像图片字节，需要设备令牌；URL 中的内容摘要随头像更换而变化 |
-| GET /status | `{connector_online:boolean}` |
+| GET /status | `connector_online` 与可用能力。存在 `directory_v2:true` 时使用以下目录、搜索、回执与诊断接口。 |
+| GET /health | 设备鉴权后返回 `ServiceHealth`，含数据库、连接器心跳、待确认命令与推送队列。无前缀的 `/health` 和 `/ready` 分别检查进程、数据库就绪状态。 |
+| GET /directory | `WorkspaceDirectory` 包含档案、未归档话题、归档 ID 列表、收件箱 ID 与档案 ID 索引。 |
+| GET /directory/topics | 仅返回活动话题列表。可选的 `activity` 表示排队、运行、等待、失败或完成，`last_submission_id` 标识最近的用户提交。 |
+| POST /directory/archives | `{ids}` → 按请求顺序返回可见归档，最多 40 个 ID。 |
+| POST /inbox/summaries | `{ids}` → 按请求顺序返回最多 40 条可见摘要，正文截取前 240 个字符。 |
+| GET /inbox/:id | 单条完整 `InboxItem`。 |
+| GET /topics/:id/submissions/:submission | 按提交 ID 取用户消息投影，供窗口外重试确认。 |
+| POST /messages/search | `{query,profile_id?,archived?,before?}` → `MessageSearchPage`。字面子串匹配，活动标题在客户端筛选。先返回归档标题，再按消息位置倒序返回正文片段。每类每页最多 40 条，`next_cursor` 原样用作下次的 `before`。 |
 | GET /topics | `Topic[]` 按 `updated_at` 倒序。默认仅返回未归档话题，`?include_archived=true` 返回全部。 |
 | POST /topics | `{request_id,profile_id,title?}` → `Topic`，幂等 202。省略标题时先显示首条消息的预览，再同步 Hermes 原生标题。 |
 | GET /topics/:id | `{topic:Topic,messages:Message[],controls:Control[]}` |
-| GET /topics/:id?recent=1 | 无限会话流首屏。返回当前话题最近 40 条消息、控制请求和 `history_cursor`。游标为 `null` 表示已到最早记录。 |
+| GET /topics/:id?recent=1 | 普通话题与无限会话流首屏。返回当前话题最近 40 条消息、控制请求和 `history_cursor`。游标为 `null` 表示已到最早记录。 |
 | GET /topics/:id/history?before=… | 用上次响应的游标取当前话题更早的最多 40 条消息。返回 `{messages,next_cursor}`，每页从旧到新排列。到达本话题第一条消息时，`next_cursor` 为 `null`。 |
 | PUT /topics/:id/archive | `{archived:boolean}` → `Topic`。重复设置同一状态安全，保留原会话和消息。 |
 | POST /topics/:id/submissions | `{submission_id,text,attachments?:{name,mime,size,content_base64}[]}` → `Message` 用户气泡，幂等 202。有附件时可传空正文。 |
@@ -79,14 +87,14 @@ Expo 通知载荷 `PushNotificationData` 为 `{inbox_id}` 或 `{topic_id,message
 - Nous 设备码使用声明 `nous_login_supported` 的连接器和即时管理请求 `nous.start`、`nous.poll`、`nous.cancel`。设备确认信息不写入会话消息或命令历史。
 - `/moa 提示词` 会为下一轮临时切换模型。BFF 在话题空闲时受理，在对应提示词排入队列前暂停该话题的其他 App 写入。网关无法确认结果时，用户可重新发送 `/moa 提示词` 恢复。
 - `select_reasoning` 的请求体为 `{effort}`，仅发给声明 `X-Hermes-Mobile-Reasoning: 1` 的连接器。
-- `watch` 的请求体为 `{}`，使用独立的临时 `command_id`。重连时同步每个已绑定话题。连接器先登记作用域，再恢复上游。BFF 忽略 `watch` 的结果，且不将临时命令写入命令表。
+- `watch` 的请求体为 `{}`，使用独立的临时 `command_id`。重连时同步每个已绑定话题。连接器先登记作用域，再恢复上游。在途、待交互和最近打开的话题优先，归档仍恢复订阅。声明 `X-Hermes-Mobile-Watch-Receipts: 1` 的连接器使用连接内 `command_result` 通知订阅处理完毕，BFF 限制为 32 个未确认订阅。旧版按 250 毫秒间隔分批。临时命令与回执无需持久化或再次 ACK。
 
 连接器返回 `{type:"command_result",command_id,status:"ok"|"error"|"unknown",session_id?,admission_id?,error?,control_status?}`。创建成功带 `session_id`，提交已接纳带 `admission_id`，确认交互关闭时带 `control_status`。BFF 持久化普通写命令的结果后，返回 `{type:"ack",id:command_id}`。重复命令只返回既有结果或 `unknown`，并沿用原 ID。无法确认交互响应时使用 `unknown`。连接关闭后，BFF 重派仍未结的原命令。
 
 连接器异步帧含 `event_id`，话题相关的异步帧还含 `topic_id`。BFF 持久化后返回 `{type:"ack",id:event_id}`。
 
 - `{type:"topic_title",event_id,topic_id,session_id,title}` 同步绑定会话的原生标题。BFF 只更新自动命名的话题。
-- `{type:"message",event_id,topic_id,message_id,submission_id?,text,attachments?,status:"streaming"|"final"}`，同一响应使用稳定的 `message_id`，`text` 为当前完整的累计文本。`final` 优先于迟到的 `streaming` 更新。省略 `attachments` 时保留该回复已保存的文件；显式空数组清空引用。
+- `{type:"message",event_id,topic_id,message_id,submission_id?,text,attachments?,status:"streaming"|"final"}`，同一响应使用稳定的 `message_id`，`text` 为当前完整的累计文本。`final` 优先于迟到的 `streaming` 更新。省略 `attachments` 时保留该回复已保存的文件，显式空数组清空引用。BFF 在消息投影保存正文，在新消息帧回执中仅保存规范化内容的 SHA-256 摘要。同 ID 同内容重放仍返回 ACK，同 ID 不同内容仍拒绝。
 - `{type:"submission",event_id,topic_id,submission_id,status:"queued"|"streaming"|"final"|"failed"|"cancelled"|"unknown",error?}`，更新原用户气泡执行状态，禁止复活已知终态。
 - `{type:"control",event_id,topic_id,control_id,kind,prompt,choices,status,submission_id?,multi_select?,approval?}`。完整的审批可带 `approval:{command,description,edit?:true}`，两个文本字段沿用 Hermes 提供的可展示内容。文件编辑只传标记，手机仅显示已有的拒绝选项。旧客户端继续使用 `prompt`。升级时先更新 BFF，再更新连接器。
 - BFF 在会话详情中用 `after_message_id` 记录请求首次出现前的末条消息，`null` 表示请求出现在所有消息之前。同一位置按请求的首次入库顺序排列，答复和关闭沿用原位置。缺少位置的历史记录按关联提问展示，只有答复记录时按首次答复之前最近的提问估算，无依据的请求标为时间未知。BFF 收到明确的成功回执后才投影已提交的答案。

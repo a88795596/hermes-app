@@ -1,11 +1,14 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { SessionRoutes } from './session-routes.js';
+import { replaySession, replayThroughSnapshot } from './canonical-recovery.js';
+import { assistantMessage, projectTurn, receiptStatus, reusedReplyText } from './canonical-projection.js';
 import { deliveryInstructions } from './delivery-context.js';
 import { discoverHandoff, sendHandoff } from './canonical-handoff.js';
 import { confirmHistoryMutation, executeHistoryMutation, historyCommands, prepareHistoryMutation, type HistoryMutation } from './canonical-history.js';
 import { configureSessionAction, executeSessionAction, queueMenu, QueueActions, replaceQueueEntry, sessionActionNames, sideTaskCompletion } from './canonical-session-actions.js';
 import { canonicalSlashNames, configureCanonicalSlash, executeCanonicalSlash, executeCanonicalTitle } from './canonical-slash.js';
 import {
-  canonicalInteger, encodeControlResponse, normalizeCanonicalEvent, normalizeTurnOutcome,
+  canonicalInteger, encodeControlResponse, normalizeCanonicalEvent,
   parseAdmissionReceipt, parseCanonicalEvent, parseControlReceipt, parseServerRequest, parseSessionSnapshot,
 } from '@hermes-mobile/hermes-adapter';
 import type { CanonicalAdmission, CanonicalPrompt, PendingAdmission, ServerRequest, SessionSnapshot } from '@hermes-mobile/hermes-adapter';
@@ -15,7 +18,7 @@ import { attachmentBytes, attachmentFilename, hasReceivedAttachments, type Downl
 import type { createDashboardManagement } from './management.js';
 import { Gateway, GatewayRefusal, integer, object } from './gateway.js';
 import type { JsonObject, WebappAccess } from './gateway.js';
-import { addProcessText, redactProcessText, removeStreamedCommentary, updateProcessTool } from './message-process.js';
+import { addProcessText, redactProcessText } from './message-process.js';
 import { DefaultModelSettings, hasModel, modelCatalog } from './models.js';
 import { enableNativeCommands, NativeCommandFailure, nativeStatusOutput, resolveNativeCommand, tuiCommandList, type NativeCommands } from './native-commands.js';
 import { Spool } from './spool.js';
@@ -31,7 +34,6 @@ type Target =
 
 type BufferState = { frames: JsonObject[]; bytes: number };
 
-const maxReasoningBytes = 2 * MAX_MESSAGE_PROCESS_TEXT_BYTES;
 const nativeSessionMutations = new Set<string>(historyCommands);
 const gatewayArgs: Record<string, string> = { undo: '[轮数]', compress: '[主题或 --preview]', new: '[名称]', reset: '[名称]',
   fast: '[on|off|status] [--global]', branch: '[新话题名称]', rewind: '[轮次 | fork 轮次]', handoff: '<目标平台>' };
@@ -72,16 +74,6 @@ type Profile = {
   creating?: BufferState;
 };
 
-function outcomeStatus(outcome: ReturnType<typeof normalizeTurnOutcome>): Turn['status'] {
-  return outcome === 'completed' ? 'final' : outcome;
-}
-
-function receiptStatus(receipt: CanonicalAdmission): Turn['status'] {
-  if (receipt.status === 'terminal') return outcomeStatus(normalizeTurnOutcome(receipt.outcome));
-  if (receipt.status === 'started') return 'streaming';
-  return receipt.status;
-}
-
 function knownRefusal(error: unknown): error is GatewayRefusal {
   return error instanceof GatewayRefusal && [4000, 4001, 4030, 4404, -32601, -32602].includes(error.code)
     && !['storage_unavailable', 'outcome_unknown', 'execution_unknown'].includes(error.reason ?? '');
@@ -91,30 +83,9 @@ function isRevision(value: unknown): boolean {
   return typeof value === 'bigint' ? value >= 0n && value <= 9_223_372_036_854_775_807n : integer(value) !== undefined;
 }
 
-function assistantMessage(turn: Turn, key: string[]): Extract<ConnectorEvent, { type: 'message' }> | undefined {
-  const warning = turn.replyStatus?.warning;
-  const progress = turn.status === 'streaming' ? turn.replyStatus?.progress : undefined;
-  if (!turn.text && !turn.process?.length && !turn.attachments?.length && !warning && !turn.replyStatus?.progress) return;
-  return {
-    type: 'message', event_id: stableId([turn.topicId, 'message', ...key]), topic_id: turn.topicId,
-    message_id: turn.replyMessageId ?? stableId([turn.topicId, 'message', turn.admissionId]),
-    text: turn.text, status: turn.status === 'streaming' ? 'streaming' : 'final',
-    ...(turn.process?.length ? { process: turn.process } : {}),
-    ...(warning || progress ? { reply_status: { ...(warning && { warning }), ...(progress && { progress }) } } : {}),
-    ...(turn.attachments?.length ? { attachments: turn.attachments } : {}),
-    ...(turn.submissionId ? { submission_id: turn.submissionId } : {}),
-  };
-}
-
-function reusedReplyText(turn: Turn | undefined, text: string | undefined): string | undefined {
-  if (!turn?.replyMessageId || !text) return text;
-  const commentary = boundedText(redactProcessText(text).trim(), MAX_MESSAGE_PROCESS_TEXT_BYTES);
-  return turn.process?.some((step) => step.kind === 'commentary' && step.text === commentary) ? text : undefined;
-}
-
 export class CanonicalConnector {
   readonly #profiles = new Map<string, Profile>();
-  readonly #sessions = new Map<string, Session>();
+  readonly #sessions = new SessionRoutes<Session>();
   readonly #queueActions = new QueueActions();
   readonly #bindings = new Map<string, Binding>();
   readonly #attaching = new Map<string, Promise<Session>>();
@@ -187,9 +158,7 @@ export class CanonicalConnector {
         () => {
           if (this.#profiles.get(ref) !== profile) return;
           this.#profiles.delete(ref);
-          for (const [topicId, session] of this.#sessions) {
-            if (session.binding.profileRef === ref) this.#sessions.delete(topicId);
-          }
+          this.#sessions.deleteProfile(ref);
           if (!this.#closed) this.onReconnect();
         }),
     };
@@ -420,7 +389,7 @@ export class CanonicalConnector {
         this.#bindings.set(topicId, created);
         const session: Session = { binding: created, gateway, targets: new Map(), reasoning: new Map(), errors: new Map() };
         if (gateway.connected) {
-          this.#sessions.set(topicId, session);
+          this.#sessions.set(session);
           session.buffer = {
             ...buffer, frames: buffer.frames.filter((frame) => object(frame.params)?.session_id === created.sessionId),
           };
@@ -1027,25 +996,9 @@ export class CanonicalConnector {
       binding, gateway, cursor: this.spool.cursor(binding.topicId), buffer: { frames: [], bytes: 0 },
       targets: new Map(), reasoning: new Map(), errors: new Map(), resuming: true,
     };
-    this.#sessions.set(binding.topicId, session);
+    this.#sessions.set(session);
     try {
-      // 先查询增量再恢复订阅，以便网关补发回放与订阅之间的事件。
-      const replay = await gateway.rpc('session.events.since', {
-        session_id: binding.sessionId,
-        ...(session.cursor && { replay_epoch: session.cursor.epoch }),
-        last_sequence: canonicalInteger(session.cursor?.sequence ?? '0'),
-      });
-      if (!Array.isArray(replay.events) || typeof replay.snapshot_required !== 'boolean') {
-        throw new Error('Hermes 回放响应无效');
-      }
-      if (!this.#currentSession(session)) throw new GatewayRefusal(4001, 'session_identity_mismatch');
-      if (!replay.snapshot_required) {
-        for (const params of replay.events) this.#frame(session, { jsonrpc: '2.0', method: 'event', params });
-      }
-      const snapshot = parseSessionSnapshot(await gateway.rpc('session.resume', {
-        session_id: binding.sessionId, omit_messages: true,
-      }));
-      if (!this.#currentSession(session)) throw new GatewayRefusal(4001, 'session_identity_mismatch');
+      const snapshot = await replaySession(session, () => this.#currentSession(session), frame => this.#frame(session, frame));
       this.#checkSnapshot(session, snapshot);
       this.#restoreSnapshot(session, snapshot);
       session.resuming = false;
@@ -1086,16 +1039,7 @@ export class CanonicalConnector {
   }
 
   #restoreSnapshot(session: Session, snapshot: SessionSnapshot): void {
-    const later: JsonObject[] = [];
-    for (const frame of session.buffer?.frames ?? []) {
-      const event = parseCanonicalEvent(frame);
-      if (event && event.type !== 'session.replay_gap' && event.replayEpoch === snapshot.replayEpoch &&
-        BigInt(event.sequence) <= BigInt(snapshot.lastSequence)) {
-        this.#frame(session, frame);
-      } else {
-        later.push(frame);
-      }
-    }
+    const later = replayThroughSnapshot(session.buffer?.frames ?? [], snapshot, frame => this.#frame(session, frame));
     this.#snapshot(session, snapshot);
     session.buffer = { frames: later, bytes: 0 };
     this.#drain(session);
@@ -1270,8 +1214,7 @@ export class CanonicalConnector {
     const profile = this.#profiles.get(profileRef);
     if (!profile || this.#closed) return;
     const sessionId = object(frame.params)?.session_id;
-    const session = [...this.#sessions.values()].find(({ binding }) =>
-      binding.profileRef === profileRef && binding.sessionId === sessionId);
+    const session = this.#sessions.lookup(profileRef, sessionId);
     const buffer = session ? session.buffer : typeof sessionId === 'string' ? profile.creating : undefined;
     if (buffer) {
       if (buffer.frames.length >= 8_192 || buffer.bytes + bytes > 8 * 1024 * 1024) {
@@ -1406,99 +1349,18 @@ export class CanonicalConnector {
         : undefined;
       const admissionId = projection.admissionId ?? matched?.admissionId;
       if (admissionId) {
-      const existing = this.spool.turn(binding.topicId, admissionId);
-      const statusUpdate = projection.type === 'status.update' || projection.type === 'agent.step';
-      const applied = existing?.replyStatus?.cursor;
-      // 思考分块会延迟回放游标落盘，状态帧仍按已写入的序号去重。
-      if (statusUpdate && applied?.epoch === cursor.epoch && BigInt(applied.sequence) >= BigInt(cursor.sequence)) {
-        this.spool.record(binding.topicId, [], session.reasoning.size ? undefined : cursor);
-        session.cursor = cursor;
-        return;
-      }
-      if (projection.type === 'reasoning.delta' && existing?.submissionId
-        && !['final', 'failed', 'cancelled'].includes(existing.status)) {
-        // 保留完整思考块以隐藏跨增量的凭据，重连从上一条已持久化事件补拉。
-        const value = (session.reasoning.get(admissionId) ?? '') + projection.text;
-        session.reasoning.set(admissionId, boundedText(value, maxReasoningBytes));
-        session.cursor = cursor;
-        return;
-      }
-      const previousText = existing?.text ?? '';
-      let text = previousText;
-      let process = existing?.process;
-      let replyStatus = statusUpdate ? { ...existing?.replyStatus, cursor } : existing?.replyStatus;
-      let status: Turn['status'] = 'streaming';
-      let publishMessage = false;
-      let submissionId = existing?.submissionId ?? null;
-      let turnError: string | undefined;
-      if (projection.type !== 'message.start' && projection.type !== 'reasoning.delta' && !statusUpdate) {
-        const reasoning = session.reasoning.get(admissionId);
-        if (reasoning) {
-          session.reasoning.delete(admissionId);
-          process = addProcessText(process, 'reasoning', redactProcessText(reasoning));
-          publishMessage = process !== existing?.process;
+        const next = projectTurn(session, projection, this.spool.turn(binding.topicId, admissionId),
+          binding.topicId, admissionId, cursor, id => this.spool.hasIntent(binding.topicId, id));
+        if (next) {
+          this.#setTurn(session, next.turn, key, next.publishMessage, cursor, next.turnError);
+          session.cursor = cursor;
+          return;
         }
-      }
-      if (projection.type === 'status.update') {
-        const warning = boundedText(redactProcessText(projection.text).trim(), MAX_MESSAGE_PROCESS_TEXT_BYTES);
-        if (warning && warning !== replyStatus?.warning) {
-          replyStatus = { ...replyStatus, warning };
-          publishMessage = true;
-        }
-      } else if (projection.type === 'agent.step') {
-        const progress = `Hermes 正在回复… · 第 ${projection.iteration} 轮迭代`;
-        if (progress !== replyStatus?.progress) {
-          replyStatus = { ...replyStatus, progress };
-          publishMessage = true;
-        }
-      } else if (projection.type === 'message.delta' && projection.text) {
-        text = previousText + projection.text;
-        publishMessage = true;
-      } else if (projection.type === 'message.interim') {
-        process = addProcessText(process, 'commentary', redactProcessText(projection.text));
-        if (projection.alreadyStreamed) text = removeStreamedCommentary(text, projection.text);
-        publishMessage = text !== previousText || process !== existing?.process;
-      } else if (projection.type === 'reasoning.available') {
-        process = addProcessText(process, 'reasoning', redactProcessText(projection.text));
-        publishMessage = process !== existing?.process;
-      } else if (projection.type === 'tool.start' || projection.type === 'tool.complete') {
-        if (projection.type === 'tool.start' && text) {
-          // 原版网关将已经流式发送的阶段说明放在工具启动前的文本增量里。
-          process = addProcessText(process, 'commentary', redactProcessText(text));
-          text = '';
-        }
-        process = updateProcessTool(process, projection.toolId, projection.name, projection.status);
-        publishMessage = text !== previousText || process !== existing?.process;
-      } else if (projection.type === 'message.complete') {
-        const provided = projection.submissionId;
-        if (!submissionId && provided && this.spool.hasIntent(binding.topicId, provided)) submissionId = provided;
-        status = outcomeStatus(projection.outcome);
-        // 已展示的内容可能位于插话前的气泡，避免把它复制到新气泡。
-        text = projection.responseReused ? previousText || reusedReplyText(existing, projection.text) || ''
-          : projection.text || previousText;
-        if (!process?.some((step) => step.kind === 'reasoning')) {
-          process = addProcessText(process, 'reasoning', projection.reasoning && redactProcessText(projection.reasoning));
-        }
-        const capturedError = session.errors.get(admissionId);
-        if (status === 'final' || status === 'failed' || status === 'cancelled') session.errors.delete(admissionId);
-        if (status === 'failed') {
-          turnError = projection.error ?? capturedError ?? (text ? undefined : 'Hermes 报告执行失败');
-        } else if (status === 'unknown') {
-          turnError = projection.error ?? capturedError ?? 'Hermes 无法确认执行结果';
-        }
-        publishMessage = true;
-      }
-      // 已结束的回复保留已确认的终态。
-      if (projection.type !== 'reasoning.delta' && (!existing || !['final', 'failed', 'cancelled'].includes(existing.status))) {
-        this.#setTurn(session, { topicId: binding.topicId, admissionId, submissionId, text, status, process, replyStatus,
-          replyMessageId: existing?.replyMessageId },
-          key, publishMessage, cursor, turnError);
-        session.cursor = cursor;
-        return;
-      }
       }
     }
-    this.spool.record(binding.topicId, title ? [title] : [], session.reasoning.size ? undefined : cursor);
+    if (title || !session.reasoning.size) {
+      this.spool.record(binding.topicId, title ? [title] : [], session.reasoning.size ? undefined : cursor);
+    }
     session.cursor = cursor;
   }
 

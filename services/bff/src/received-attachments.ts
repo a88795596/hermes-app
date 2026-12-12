@@ -34,6 +34,19 @@ export async function validateReceivedAttachments(db: PoolClient, attachments: A
   }
 }
 
+// null 表示请求了无效区间。仍查询元数据，避免通过 416 泄露不可见附件。
+function parseRange(range: string) {
+  const match = /^bytes=(\d*)-(\d*)$/u.exec(range);
+  if (!match || (!match[1] && !match[2])) return null;
+  const limit = MAX_RECEIVED_ATTACHMENT_BYTES;
+  const start = match[1] ? Number(match[1]) : null;
+  const end = match[2] ? Number(match[2]) : limit - 1;
+  if (!Number.isSafeInteger(end)) return null;
+  if (start === null) return end > 0 ? { start, length: Math.min(end, limit) } : null;
+  if (!Number.isSafeInteger(start) || start >= limit || start > end) return null;
+  return { start, length: Math.min(end + 1, limit) - start };
+}
+
 export function registerReceivedAttachments(api: FastifyInstance, store: Store, refs: Set<string>,
   config: { connectorToken: string; inboxDeliveryToken?: string }, authenticate: (request: FastifyRequest) => Promise<string>) {
   api.put("/internal/attachments/v1/:id", {
@@ -50,45 +63,49 @@ export function registerReceivedAttachments(api: FastifyInstance, store: Store, 
     const profile = string(profile_ref, "配置档案名称", 64);
     if (!refs.has(profile)) missing("配置档案");
     const file = attachmentUpload(upload, MAX_RECEIVED_ATTACHMENT_BYTES);
-    const metadata = await store.transaction((db) => storeAttachment(db, id, profile, file));
+    const source = matchesToken(readBearer(request), config.connectorToken) ? "connector" : "delivery";
+    const metadata = await store.transaction((db) => storeAttachment(db, id, profile, file, source));
     return { data: metadata, request_id: request.id, server_time: new Date().toISOString() };
   });
 
-  api.get("/mobile/v1/attachments/:id", { onRequest: async (request) => { await authenticate(request); } }, async (request, reply) => {
-    const id = uuid(record(request.params).id, "附件 ID");
-    const { rows: [attachment] } = await store.query<{ metadata: Attachment; content: Buffer }>(`
-      SELECT a.metadata, a.content FROM received_attachments a
-      WHERE a.id = $1 AND a.profile_ref = ANY($2) AND (
-        EXISTS (SELECT 1 FROM inbox i WHERE i.profile_ref = a.profile_ref AND i.data->'attachments' @> $3::jsonb)
-        OR EXISTS (SELECT 1 FROM messages m JOIN topics t ON t.id = m.topic_id
-          WHERE t.profile_ref = a.profile_ref AND m.data->'attachments' @> $3::jsonb)
-      )`, [id, [...refs], JSON.stringify([{ attachment_id: id }])]);
-    if (!attachment) missing("附件");
-    const { metadata, content } = attachment;
-    const filename = encodeURIComponent(metadata.name).replace(/['()*]/gu, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
-    reply.type(metadata.mime).header("X-Content-Type-Options", "nosniff")
-      .header("Content-Disposition", `attachment; filename="attachment"; filename*=UTF-8''${filename}`)
-      .header("Content-Security-Policy", "sandbox; default-src 'none'")
-      .header("Accept-Ranges", "bytes");
-    const range = request.method === "HEAD" || request.headers["if-range"] ? undefined : request.headers.range;
-    if (range !== undefined) {
-      const match = /^bytes=(\d*)-(\d*)$/u.exec(range);
-      let start = 0;
-      let end = content.length - 1;
-      if (match?.[1]) {
-        start = Number(match[1]);
-        if (match[2]) end = Number(match[2]);
-      } else if (match?.[2]) {
-        start = Math.max(0, content.length - Number(match[2]));
+  // Fastify 自动生成的 HEAD 会按实际响应体重算长度，需要显式保留原文件大小。
+  api.route({ method: ["HEAD", "GET"], url: "/mobile/v1/attachments/:id", exposeHeadRoute: false,
+    onRequest: async (request) => { await authenticate(request); },
+    async handler(request, reply) {
+      const id = uuid(record(request.params).id, "附件 ID");
+      const head = request.method === "HEAD";
+      const range = head || request.headers["if-range"] || request.headers.range === undefined
+        ? undefined : parseRange(request.headers.range);
+      const args: unknown[] = [id, [...refs], JSON.stringify([{ attachment_id: id }])];
+      let bytes = head || range === null ? "NULL::bytea" : "a.content";
+      if (range) {
+        // 一个查询同时检查可见性、读取大小和截取字节。PostgreSQL 的 bytea 从 1 开始计数。
+        bytes = "substring(a.content FROM COALESCE($4::int, GREATEST(0, octet_length(a.content) - $5::int)) + 1 FOR $5::int)";
+        args.push(range.start, range.length);
       }
-      if (!match || (!match[1] && !match[2]) || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
-        (match[2] && !Number.isSafeInteger(Number(match[2]))) || start >= content.length || start > end) {
-        return reply.code(416).header("Content-Range", `bytes */${content.length}`).send();
+      const { rows: [attachment] } = await store.query<{ metadata: Attachment; size: number; content: Buffer | null }>(`
+        SELECT a.metadata, octet_length(a.content) AS size, ${bytes} AS content FROM received_attachments a
+        WHERE a.id = $1 AND a.profile_ref = ANY($2) AND (
+          EXISTS (SELECT 1 FROM inbox i WHERE i.profile_ref = a.profile_ref AND i.data->'attachments' @> $3::jsonb)
+          OR EXISTS (SELECT 1 FROM messages m JOIN topics t ON t.id = m.topic_id
+            WHERE t.profile_ref = a.profile_ref AND m.data->'attachments' @> $3::jsonb)
+        )`, args);
+      if (!attachment) missing("附件");
+      const { metadata, size, content } = attachment;
+      const filename = encodeURIComponent(metadata.name).replace(/['()*]/gu, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
+      reply.type(metadata.mime).header("X-Content-Type-Options", "nosniff")
+        .header("Content-Disposition", `attachment; filename="attachment"; filename*=UTF-8''${filename}`)
+        .header("Content-Security-Policy", "sandbox; default-src 'none'")
+        .header("Accept-Ranges", "bytes");
+      if (head) return reply.header("Content-Length", size).send();
+      if (!content?.length || range === null) {
+        return reply.code(416).header("Content-Range", `bytes */${size}`).send();
       }
-      end = Math.min(end, content.length - 1);
-      return reply.code(206).header("Content-Range", `bytes ${start}-${end}/${content.length}`)
-        .header("Content-Length", end - start + 1).send(content.subarray(start, end + 1));
-    }
-    return reply.header("Content-Length", content.length).send(content);
+      if (range) {
+        const start = range.start ?? size - content.length;
+        reply.code(206).header("Content-Range", `bytes ${start}-${start + content.length - 1}/${size}`);
+      }
+      return reply.header("Content-Length", content.length).send(content);
+    },
   });
 }

@@ -9,6 +9,7 @@ import { formatTopicTime, groupTopics } from "./topic-groups";
 
 export interface TopicListRow {
   id: string;
+  pinned?: boolean;
   title: string;
   status: string;
   newProfileId?: string;
@@ -24,6 +25,7 @@ interface TopicListProps {
   archived: boolean;
   busy: boolean;
   onOpen: (row: TopicListRow) => void;
+  onPin?: (id: string) => void;
   onArchive: (row: TopicListRow) => void;
   ref?: Ref<TopicListHandle>;
 }
@@ -44,7 +46,7 @@ function ArchiveAction({ translation, visible, busy, title, onPress }: {
   </Animated.View>;
 }
 
-function TopicRow({ row, archived, busy, onOpen, onArchive, activeRef, now }: Omit<TopicListProps, "rows" | "ref"> & {
+function TopicRow({ row, archived, busy, onOpen, onArchive, onPin, activeRef, now }: Omit<TopicListProps, "rows" | "ref"> & {
   row: TopicListRow; activeRef: RefObject<RefObject<SwipeableMethods | null> | null>; now: Date;
 }) {
   const { colors, styles } = useTheme();
@@ -82,12 +84,18 @@ function TopicRow({ row, archived, busy, onOpen, onArchive, activeRef, now }: Om
       <View style={layout.details}>
         <Text numberOfLines={2} style={styles.heading}>{row.title}</Text>
         {!!row.profileLabel && <Text style={styles.muted}>{row.profileLabel}</Text>}
-        {!!row.status && <Text style={styles.caption}>{row.status}</Text>}
-        <Text style={styles.caption}>
+        <Text numberOfLines={1} style={styles.caption}>
+          {row.status ? row.status + " · " : ""}
           {archived ? (created === updated ? `创建与更新于 ${updated}` : `创建 ${created} · 更新 ${updated}`) : updated}
         </Text>
       </View>
     </Pressable>
+    {!archived && onPin && <Pressable accessibilityRole="button" accessibilityState={{ selected: !!row.pinned }}
+      accessibilityLabel={`${row.pinned ? "取消置顶" : "置顶"}会话：${row.title}`}
+      onPress={() => { haptic("selection"); onPin(row.id); }}
+      style={({ pressed }) => [layout.pin, (pressed || !row.pinned) && styles.faded]}>
+      <Icon name={row.pinned ? "pinned" : "pin"} color={row.pinned ? colors.accent : colors.muted} size={18} />
+    </Pressable>}
     {archived && <Pressable accessibilityRole="button" accessibilityLabel={`恢复会话：${row.title}`}
       accessibilityState={{ disabled: busy }} disabled={busy} onPress={archive}
       style={({ pressed }) => [layout.restore, { borderColor: colors.accent }, (pressed || busy) && styles.faded]}>
@@ -109,26 +117,30 @@ function TopicRow({ row, archived, busy, onOpen, onArchive, activeRef, now }: Om
   </ReanimatedSwipeable>;
 }
 
-export function TopicList({ rows, archived, busy, onOpen, onArchive, ref }: TopicListProps) {
+export function TopicList({ rows, archived, busy, onOpen, onArchive, onPin, ref }: TopicListProps) {
   const { colors } = useTheme();
   const reduced = useReduceMotion();
   const activeRef = useRef<RefObject<SwipeableMethods | null>>(null);
   useImperativeHandle(ref, () => ({ close: () => activeRef.current?.current?.close() }), []);
   const now = new Date();
 
-  return groupTopics(rows, now).map(({ title, rows }) => (
+  const pinned = rows.filter((row) => row.pinned);
+  const groups = groupTopics(rows.filter((row) => !row.pinned), now);
+  if (pinned.length) groups.unshift({ title: "置顶", rows: pinned });
+  return groups.map(({ title, rows }) => (
     <Animated.View key={title ?? "undated"} collapsable={false} layout={reduced ? undefined : rearrange}>
       {title && <SectionLabel>{title}</SectionLabel>}
       {rows.map((row, index) => <Animated.View key={row.id} layout={reduced ? undefined : rearrange}
         exiting={reduced ? undefined : FadeOut.duration(140)}
         style={(archived || index < rows.length - 1) && [layout.divided, { borderColor: colors.edge }]}>
-        <TopicRow row={row} archived={archived} busy={busy} onOpen={onOpen} onArchive={onArchive} activeRef={activeRef} now={now} />
+        <TopicRow row={row} archived={archived} busy={busy} onOpen={onOpen} onArchive={onArchive} onPin={onPin} activeRef={activeRef} now={now} />
       </Animated.View>)}
     </Animated.View>
   ));
 }
 
 const layout = StyleSheet.create({
+  pin: { width: 44, height: 44, alignItems: "center", justifyContent: "center" },
   row: { flexDirection: "row", alignItems: "center", gap: 6 },
   divided: { borderBottomWidth: StyleSheet.hairlineWidth },
   open: { flex: 1, minWidth: 0, minHeight: 64, paddingVertical: 10, flexDirection: "row", alignItems: "center", gap: 14 },

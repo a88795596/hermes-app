@@ -82,7 +82,7 @@ function runtime(t) {
   const dependencies = {
     "expo-crypto": { randomUUID, CryptoDigestAlgorithm: { SHA256: "sha256" },
       digestStringAsync: async (algorithm, value) => createHash(algorithm).update(value).digest("hex") },
-    "expo-file-system": { Directory, File, FileMode: { ReadOnly: "read", WriteOnly: "write" }, Paths: { cache: directory } },
+    "expo-file-system": { Directory, File, FileMode: { ReadOnly: "read", WriteOnly: "write" }, Paths: { cache: new Directory(directory) } },
     "expo-media-library": { requestPermissionsAsync: async (...args) => {
       state.permissions.push(args);
       return { granted: state.granted };
@@ -98,7 +98,7 @@ function runtime(t) {
     } },
     "./attachment-content": content,
   };
-  return { state, directory, reload: () => loadModule("load-attachment", dependencies).loadAttachment,
+  return { state, directory, previewCache: loadModule("load-attachment", dependencies).previewCache, reload: () => loadModule("load-attachment", dependencies).loadAttachment,
     save: () => loadModule("load-attachment", dependencies).saveAttachment };
 }
 
@@ -257,4 +257,17 @@ test("附件记录无效时不申请相册权限、打开文件夹或发起下�
   assert.deepEqual(state.permissions, []);
   assert.equal(fs.existsSync(fileURLToPath(state.pickedDirectory.uri)), false);
   assert.equal(state.requests, 0);
+});
+
+test("清理本机预览仅移除已完成的下载，保留传输和用户导出文件", async (t) => {
+  const { directory, previewCache, reload } = runtime(t);
+  const saved = await reload()(session, item, signal());
+  saved.dispose();
+  const keep = ["received-" + randomUUID() + ".part", "received-report.md", "report.md"];
+  for (const name of keep) fs.writeFileSync(join(directory, name), "keep");
+  assert.equal(previewCache(), item.size);
+  assert.ok(fs.existsSync(fileURLToPath(saved.uri)));
+  assert.equal(previewCache(true), item.size);
+  assert.equal(previewCache(), 0);
+  assert.deepEqual(fs.readdirSync(directory).sort(), keep.sort());
 });

@@ -7,6 +7,9 @@ export interface Cache {
   list<T>(prefix: string): Promise<T[]>;
   addToSet(prefix: string, members: readonly string[]): Promise<void>;
   set(key: string, value: unknown): Promise<void>;
+  batch(entries: readonly (readonly [string, unknown])[]): Promise<void>;
+  historyBytes(): Promise<number>;
+  clearHistory(): Promise<void>;
   remove(key: string): Promise<void>;
   clear(): Promise<void>;
   close(): Promise<void>;
@@ -18,6 +21,7 @@ export async function openCache(session: Session): Promise<Cache> {
   try {
     await db.execAsync(`
       PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
     `);
   } catch (error) {
@@ -47,6 +51,23 @@ export async function openCache(session: Session): Promise<Cache> {
     },
     async set(key, value) {
       await db.runAsync("INSERT OR REPLACE INTO cache (key, value) VALUES (?, ?)", key, JSON.stringify(value));
+    },
+    async batch(entries) {
+      const encoded = entries.map(([key, value]) => [key, JSON.stringify(value)] as const);
+      await db.withExclusiveTransactionAsync(async (tx) => {
+        for (const [key, value] of encoded) {
+          if (value === undefined) await tx.runAsync("DELETE FROM cache WHERE key = ?", key);
+          else await tx.runAsync("INSERT OR REPLACE INTO cache (key, value) VALUES (?, ?)", key, value);
+        }
+      });
+    },
+    async historyBytes() {
+      const row = await db.getFirstAsync<{ size: number }>(`SELECT coalesce(sum(length(cast(value AS blob))),0) AS size
+        FROM cache WHERE key GLOB 'history-page:*' OR key GLOB 'inbox-detail:*' OR key GLOB 'submission-receipt:*'`);
+      return row?.size ?? 0;
+    },
+    async clearHistory() {
+      await db.runAsync("DELETE FROM cache WHERE key GLOB 'history-page:*' OR key GLOB 'inbox-detail:*' OR key GLOB 'submission-receipt:*'");
     },
     async remove(key) {
       await db.runAsync("DELETE FROM cache WHERE key = ?", key);

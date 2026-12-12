@@ -1,6 +1,6 @@
 import argparse
 import asyncio
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 import importlib
 import io
 import json
@@ -238,7 +238,7 @@ class AdapterTest(unittest.TestCase):
                 None, session, "独立投递"))))
         for result in results:
             self.assertTrue(result.success)
-            with sqlite3.connect(self.path) as db:
+            with closing(sqlite3.connect(self.path)) as db, db:
                 target = db.execute("SELECT session_id FROM delivery_sessions WHERE delivery_id = ?",
                                     (result.message_id,)).fetchone()
             self.assertEqual(target, (session,))
@@ -284,7 +284,7 @@ class AdapterTest(unittest.TestCase):
                         self.cli["handler_fn"](args)
                 self.assertEqual(raised.exception.code, 0)
                 result = json.loads(output.getvalue())
-                with sqlite3.connect(self.path) as db:
+                with closing(sqlite3.connect(self.path)) as db, db:
                     row = db.execute("SELECT session_id FROM delivery_sessions WHERE delivery_id = ?",
                                      (result["message_id"],)).fetchone()
                 self.assertEqual(row[0] if row else None, expected)

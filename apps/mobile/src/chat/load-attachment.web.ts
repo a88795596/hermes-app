@@ -44,3 +44,7 @@ export async function saveChatFile(name: string, mime: string, body: string) {
   try { link.click(); } finally { link.remove(); setTimeout(() => URL.revokeObjectURL(url), 60_000); }
   return true;
 }
+
+export function previewCache(_clear = false) {
+  return 0;
+}

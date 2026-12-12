@@ -3,33 +3,18 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppState } from "react-native";
 import { randomUUID } from "expo-crypto";
 import { compressionCommand } from "@hermes-mobile/protocol";
-import type { AttachmentUpload, Control, InboxItem, Message, MobileNotice, ModelRequest, ModelSelectionRequest, NativeCommandRequest, Profile, ProfilePreferencesUpdate, ReasoningEffort, ReasoningRequest, SessionStatus, Topic, TopicDetail, TopicHistoryPage } from "@hermes-mobile/protocol";
+import type { AttachmentUpload, Control, Message, ModelRequest, ModelSelectionRequest, NativeCommandRequest, Profile, ProfilePreferencesUpdate, ReasoningEffort, ReasoningRequest, SessionStatus, Topic, TopicDetail, TopicHistoryPage } from "@hermes-mobile/protocol";
 import type { Session } from "../auth/session";
 import { openCache, type Cache } from "../db/cache";
 import { selectProfile } from "../profiles/selection";
-import { ApiError, request } from "./api";
+import { startLiveSync } from "./live-sync";
+import { Drafts } from "./drafts";
+import { fetchDirectory, inboxDetail, newlyCompleted, withActivity, type Directory } from "./directory";
+import { deliverPending, pendingKey, type Pending } from "./outbox";
+import { ApiError, isPermanentApiFailure, request } from "./api";
 import { boundedDetail, bridgeHistory, localHistoryPage, prependHistory, recentHistory, type StreamHistory } from "./stream-history";
 
-interface Directory {
-  profiles: Profile[];
-  topics: Topic[];
-  inbox: InboxItem[];
-  connector_online?: boolean;
-  reasoning_supported?: boolean;
-  attachments_supported?: boolean;
-  native_commands_supported?: boolean;
-  nous_login_supported?: boolean;
-}
-
-export interface Pending {
-  submission_id: string;
-  topic_id: string;
-  profile_id?: string;
-  text: string;
-  attachments?: AttachmentUpload[];
-  created_at: number;
-  error?: string;
-}
+export type { Pending } from "./outbox";
 
 const emptyDirectory: Directory = { profiles: [], topics: [], inbox: [] };
 const inboxReadPrefix = "inbox-read:";
@@ -44,10 +29,7 @@ async function savedStreamDetail(cache: Cache, id: string) {
   const detail = await cache.get<TopicDetail>(recentKey(id)) ?? await cache.get<TopicDetail>(topicKey(id));
   return detail && boundedDetail(detail);
 }
-const pendingKey = (id: string) => `pending:${id}`;
 const revokeError = (error: unknown) => error instanceof ApiError && error.status === 401;
-const isPermanentApiFailure = (error: unknown): error is ApiError =>
-  error instanceof ApiError && !error.retryable && error.status !== 429;
 const inactiveSubmission = new Set<Message["status"]>(["final", "failed", "unknown", "cancelled"]);
 function activeStreamingIds(messages: Message[]) {
   const inactive = new Set<string>();
@@ -63,10 +45,19 @@ function activeStreamingIds(messages: Message[]) {
 
 export function useWorkspace(session: Session, routedTopicId: string | null, localTopic: boolean, streamProfile?: { profileId?: string }) {
   const [cache, setCache] = useState<Cache>();
+  const draftStore = useRef<Drafts | undefined>(undefined);
+  const [draftState, updateDrafts] = useState<Pick<Drafts, "items" | "files">>({ items: {}, files: {} });
+  const [draftError, setDraftError] = useState<string>();
+  const [missingFiles, setMissingFiles] = useState<string>();
+  const [completion, setCompletion] = useState<Topic>();
+  const dismissCompletion = useCallback(() => setCompletion(undefined), []);
+  const [pinned, setPinned] = useState<string[]>([]);
+  const [lastSync, setLastSync] = useState<number>();
   const [directory, setDirectory] = useState(emptyDirectory);
   const [readInboxIds, setReadInboxIds] = useState<ReadonlySet<string>>(new Set());
-  const unreadInboxIds = useMemo(() => new Set(directory.inbox.map((item) => item.inbox_id).filter((id) => !readInboxIds.has(id))),
-    [directory.inbox, readInboxIds]);
+  const inboxIndex = directory.inbox_index ?? directory.inbox;
+  const unreadInboxIds = useMemo(() => new Set(inboxIndex.map((item) => item.inbox_id).filter((id) => !readInboxIds.has(id))),
+    [inboxIndex, readInboxIds]);
   const [infiniteFlow, updateInfiniteFlow] = useState(false);
   const [displaySettings, updateDisplaySettings] = useState<DisplaySettings>({});
   const [preferencesSaving, setPreferencesSaving] = useState(false);
@@ -80,12 +71,10 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
   const topicId = routedTopicId ?? streamTopic?.id ?? null;
   const visibleStream = useRef(streamTopic);
   const currentDirectory = useRef(directory);
-  const [fullDetails, setFullDetails] = useState<Record<string, TopicDetail>>({});
   const [historyByTopic, setHistoryByTopic] = useState<Record<string, StreamHistory>>({});
   const histories = useRef(historyByTopic);
-  const topicDetails = !routedTopicId && streamProfileId ? {
-    ...fullDetails, ...Object.fromEntries(Object.entries(historyByTopic).map(([id, history]) => [id, history.detail])),
-  } : fullDetails;
+  const topicDetails = useMemo(() => Object.fromEntries(Object.entries(historyByTopic)
+    .map(([id, history]) => [id, history.detail])), [historyByTopic]);
   const updateHistory = useCallback((id: string, next: StreamHistory | undefined) => {
     const updated = { ...histories.current };
     if (next) updated[id] = next;
@@ -130,18 +119,29 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
     active.current = true;
     let cancelled = false;
     let db: Cache | undefined;
+    let drafts: Drafts | undefined;
     void openCache(session).then(async (opened) => {
       db = opened;
       if (cancelled) {
         await db.close();
         return;
       }
-      const [ended, savedPending, savedInfiniteFlow, savedDisplay, savedReadIds] = await Promise.all([
+      // Render immutable snapshots so an edited draft invalidates memoized UI,
+      // without duplicating attachment content or exposing mutable store maps.
+      const publishDrafts = () => {
+        if (!cancelled && drafts) updateDrafts({ items: { ...drafts.items }, files: { ...drafts.files } });
+      };
+      drafts = new Drafts(db, publishDrafts, (failure) => {
+        if (!cancelled) setDraftError(failure === undefined ? undefined : "无法保存草稿，请检查本机存储空间。");
+      });
+      const [ended, savedPending, savedInfiniteFlow, savedDisplay, savedReadIds, pinnedTopics] = await Promise.all([
         db.get<boolean>("session-ended"),
         db.list<Pending>("pending:"),
         db.get<boolean>("infinite-flow"),
         db.get<DisplaySettings>("chat-display"),
         db.list<string>(inboxReadPrefix),
+        db.get<string[]>("pinned-topics"),
+        drafts.restore(),
       ]);
       if (ended) {
         revoked.current = true;
@@ -155,6 +155,9 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
       updateDisplaySettings(savedDisplay ?? {});
       setPending(savedPending);
       setReadInboxIds(new Set(savedReadIds));
+      setPinned(pinnedTopics ?? []);
+      draftStore.current = drafts;
+      publishDrafts();
       setCache(db);
     }).catch((failure: unknown) => {
       if (!cancelled) setStorageError(failure instanceof Error ? failure.message : "无法访问本地历史记录。");
@@ -162,9 +165,34 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
     return () => {
       cancelled = true;
       active.current = false;
-      if (db) void db.close().catch(() => {});
+      if (db) void (drafts?.flush() ?? Promise.resolve()).catch(() => {}).then(() => db?.close()).catch(() => {});
     };
   }, [session]);
+
+  const draft = topicId ? draftState.items[topicId] : undefined;
+  const restoreDraftFiles = useCallback(async (id: string) => {
+    try {
+      await draftStore.current?.loadFiles(id);
+      if (active.current) setMissingFiles((current) => current === id ? undefined : current);
+    } catch {
+      if (active.current && visibleTopic.current === id) setMissingFiles(id);
+    }
+  }, []);
+  useEffect(() => {
+    if (cache && topicId && draft?.fileKey && !sessionEnded) void restoreDraftFiles(topicId);
+  }, [cache, topicId, draft, sessionEnded, restoreDraftFiles]);
+  const pinWrites = useRef(Promise.resolve());
+  const togglePin = useCallback((id: string) => {
+    const task = pinWrites.current.then(async () => {
+      if (!cache || signingOut.current || revoked.current) throw new Error("无法保存置顶设置。");
+      const current = await cache.get<string[]>("pinned-topics") ?? [];
+      const next = current.includes(id) ? current.filter((key) => key !== id) : [id, ...current];
+      await cache.set("pinned-topics", next);
+      if (active.current && !revoked.current) setPinned(next);
+    });
+    pinWrites.current = task.catch(() => {});
+    return task;
+  }, [cache]);
 
   const markInboxRead = useCallback(async (ids: readonly string[]) => {
     if (!cache || !active.current || revoked.current || signingOut.current) throw new Error("无法访问本地收件箱。");
@@ -184,7 +212,8 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
   useEffect(() => { selectedStreamProfile.current = streamProfileId; }, [streamProfileId]);
 
   const storedTopic = directory.topics.find((topic) => topic.topic_id === streamTopic?.id);
-  const invalidStream = !!storedTopic && (storedTopic.archived || storedTopic.profile_id !== streamTopic?.profileId);
+  const invalidStream = !!storedTopic && (storedTopic.archived || storedTopic.profile_id !== streamTopic?.profileId)
+    || !!streamTopic && !!directory.archived_ids?.includes(streamTopic.id);
   const restoreStream = useCallback(() => {
     const profileId = selectedStreamProfile.current;
     if (!cache || !profileId || !active.current || revoked.current || signingOut.current) return Promise.resolve(undefined);
@@ -194,7 +223,7 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
         const key = `infinite-topic:${profileId}`;
         let id = await cache.get<string>(key);
         const topic = currentDirectory.current.topics.find((item) => item.topic_id === id);
-        if (typeof id !== "string" || !id || topic?.archived || (topic && topic.profile_id !== profileId)) {
+        if (typeof id !== "string" || !id || currentDirectory.current.archived_ids?.includes(id) || topic?.archived || (topic && topic.profile_id !== profileId)) {
           if (!active.current || revoked.current || signingOut.current) throw new Error("设备会话已结束。");
           id = randomUUID();
           await cache.set(key, id);
@@ -231,7 +260,7 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
       const saved = await savedStreamDetail(cache, id);
       const topic = directory.topics.find((item) => item.topic_id === id) ?? saved?.topic;
       if (cancelled || !active.current || revoked.current) return;
-      if (topic?.archived || (topic && topic.profile_id !== profileId) || (saved && saved.topic.profile_id !== profileId)) {
+      if (directory.archived_ids?.includes(id) || topic?.archived || (topic && topic.profile_id !== profileId) || (saved && saved.topic.profile_id !== profileId)) {
         setStreamTopics((current) => {
           if (!current[profileId]) return current;
           const next = { ...current };
@@ -244,7 +273,7 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
       if (saved && !histories.current[id]) updateHistory(id, recentHistory(saved));
     })).catch(() => { /* 相邻页预读失败不阻塞当前会话，选中后走正常恢复。 */ });
     return () => { cancelled = true; };
-  }, [cache, directory.profiles, directory.topics, sessionEnded, streamProfileId, updateHistory]);
+  }, [cache, directory.archived_ids, directory.profiles, directory.topics, sessionEnded, streamProfileId, updateHistory]);
 
   async function setInfiniteFlow(enabled: boolean) {
     if (!cache || revoked.current || signingOut.current) throw new Error("无法访问本地设置。");
@@ -261,7 +290,10 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
   }
 
   useEffect(() => {
-    const listener = AppState.addEventListener("change", (state) => setForeground(state === "active"));
+    const listener = AppState.addEventListener("change", (state) => {
+      setForeground(state === "active");
+      if (state !== "active") void draftStore.current?.flush().catch(() => setDraftError("无法保存草稿。"));
+    });
     return () => listener.remove();
   }, []);
 
@@ -305,22 +337,26 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
     method: "POST", body: { request_id: id, profile_id: profileId }, signal,
   }), [call]);
 
-  const loadDirectory = useCallback(() => {
+  const readInboxItem = useCallback(async (id: string, signal?: AbortSignal) => {
+    if (!cache || revoked.current) throw new Error("无法访问收件箱。");
+    const modern = currentDirectory.current.directory_v2 ?? (await call<Directory>("/status", { signal })).directory_v2;
+    return inboxDetail(call, cache, id, signal, !modern);
+  }, [cache, call]);
+
+  const loadDirectory = useCallback((topicsOnly = false) => {
     if (!cache || !active.current || revoked.current) return Promise.resolve();
     if (directoryLoad.current) return directoryLoad.current;
     const task = (async () => {
       try {
-        const [profiles, topics, inbox, status] = await Promise.all([
-          call<Profile[]>("/profiles"),
-          call<Topic[]>("/topics?include_archived=true"),
-          call<InboxItem[]>("/inbox"),
-          call<Pick<Directory, "connector_online" | "reasoning_supported" | "attachments_supported" | "native_commands_supported" | "nous_login_supported">>("/status"),
-        ]);
+        const next = await fetchDirectory(call, currentDirectory.current, topicsOnly);
         if (!active.current || revoked.current) return;
-        const next = { profiles, topics, inbox, ...status };
         await cache.set("directory", next);
         if (!active.current || revoked.current) return;
         setNetwork("online");
+        setLastSync(Date.now());
+        const completed = newlyCompleted(currentDirectory.current, next, visibleTopic.current);
+        if (completed) setCompletion(completed);
+        currentDirectory.current = next;
         setDirectory(next);
       } catch (failure) {
         if (!active.current || revoked.current) return;
@@ -365,9 +401,13 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
     if (!active.current || revoked.current) return;
     const applyArchive = (current: Directory): Directory => ({
       ...current,
-      topics: current.topics.some((topic) => topic.topic_id === id)
-        ? current.topics.map((topic) => topic.topic_id === id ? { ...topic, archived: next.archived } : topic)
-        : [...current.topics, next],
+      ...(current.archived_ids && {
+        archived_ids: archived ? [id, ...current.archived_ids.filter((item) => item !== id)] : current.archived_ids.filter((item) => item !== id),
+      }),
+      topics: current.directory_v2 && archived ? current.topics.filter((topic) => topic.topic_id !== id)
+        : current.topics.some((topic) => topic.topic_id === id)
+          ? current.topics.map((topic) => topic.topic_id === id ? { ...topic, archived: next.archived } : topic)
+          : [...current.topics, next],
     });
     // 与目录拉取共用写入顺序，确保已确认的归档状态可离线读取。
     const save = (async () => {
@@ -388,7 +428,7 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
     }
   }
 
-  const loadTopic = useCallback((id: string, notificationSignal?: AbortSignal, recent = !notificationSignal && visibleStream.current?.id === id) => {
+  const loadTopic = useCallback((id: string, notificationSignal?: AbortSignal, recent = !notificationSignal) => {
     if (!cache || !active.current || revoked.current) return Promise.resolve(undefined);
     const existing = detailLoads.current.get(id);
     if (existing?.recent === recent && !notificationSignal) return existing.task;
@@ -420,12 +460,16 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
             }
             if (!active.current || revoked.current) return;
             updateHistory(id, history);
-          } else setFullDetails((current) => ({ ...current, [id]: next }));
+          } else {
+            updateHistory(id, recentHistory(next));
+          }
+          setLastSync(Date.now());
           setDirectory((current) => {
             const topic = current.topics.find((topic) => topic.topic_id === id);
-            const updated = next.topic;
+            const updated = withActivity(next, topic);
             if (!topic || (topic.updated_at && updated.updated_at && topic.updated_at > updated.updated_at)
-              || (topic.title === updated.title && topic.status === updated.status && topic.updated_at === updated.updated_at)) return current;
+              || (topic.title === updated.title && topic.status === updated.status && topic.updated_at === updated.updated_at
+                && topic.activity === updated.activity && topic.last_submission_id === updated.last_submission_id)) return current;
             return { ...current, topics: current.topics.map((entry) => entry.topic_id === id ? { ...updated, archived: topic.archived } : entry) };
           });
         }
@@ -433,7 +477,6 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
       } catch (failure) {
         if (!active.current || revoked.current || notificationSignal?.aborted) return;
         if (failure instanceof ApiError && failure.status === 404) {
-          setFullDetails((current) => { const next = { ...current }; delete next[id]; return next; });
           setStatusByTopic((current) => { const next = { ...current }; delete next[id]; return next; });
           updateHistory(id, undefined);
           await Promise.all([cache.remove(topicKey(id)), cache.remove(recentKey(id)), cache.remove(statusKey(id))]).catch(() => {});
@@ -463,11 +506,13 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
     let timer: ReturnType<typeof setTimeout> | undefined;
     let failures = 0;
     let idleSyncs = 0;
+    let delay = 3000;
     async function poll() {
       try {
         const { activity, ...status } = await call<SessionStatus>(`/topics/${id}/status`, { signal: abort.signal });
         if (abort.signal.aborted || revoked.current) return;
         failures = 0;
+        delay = activity === "idle" && !streamingIds ? 15_000 : 3000;
         setLiveActivity({ topicId: id, streamingIds, activity });
         const reading = { reasoningSetting, status };
         const serialized = JSON.stringify(reading);
@@ -486,6 +531,7 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
           void loadDirectory();
         } else if (!(failure instanceof ApiError)) {
           failures += 1;
+          delay = 3000;
           if (failures >= 2) {
             syncNeedsRetry.current = true;
             setNetwork("offline");
@@ -494,7 +540,7 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
         }
         // 单次查询失败保留最后确认的状态，下一次轮询会重试。
       } finally {
-        if (!abort.signal.aborted) timer = setTimeout(poll, 3000);
+        if (!abort.signal.aborted) timer = setTimeout(poll, delay);
       }
     }
     void poll();
@@ -503,7 +549,7 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
 
   const loadOlderHistory = useCallback(async (id: string) => {
     const current = histories.current[id];
-    if (!current?.cursor || current.loading || !cache || !active.current || revoked.current || visibleStream.current?.id !== id) return;
+    if (!current?.cursor || current.loading || !cache || !active.current || revoked.current || visibleTopic.current !== id) return;
     const before = current.cursor;
     const key = `history-page:${id}:${before}`;
     updateHistory(id, { ...current, loading: true, error: undefined });
@@ -538,10 +584,10 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
   }, [cache, call, updateHistory]);
 
   const readFullTopic = useCallback(async (id: string) => {
-    if (visibleStream.current?.id === id) {
+    if (visibleTopic.current === id) {
       await detailLoads.current.get(id)?.task;
       const history = histories.current[id];
-      if (active.current && !revoked.current && history && !history.hasMore && visibleStream.current?.id === id) {
+      if (active.current && !revoked.current && history && !history.hasMore && visibleTopic.current === id) {
         return { ...history.detail, messages: [...history.messages, ...history.detail.messages], history_cursor: null };
       }
     }
@@ -564,6 +610,14 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
     }
   }, [cache, call]);
 
+  const readNotificationTopic = useCallback(async (id: string, signal: AbortSignal, target?: string) => {
+    if (target) {
+      const page = await loadTopic(id, signal, true);
+      if (!page?.history_cursor || page.messages.some((row) => row.message_id === target)) return page;
+    }
+    return loadTopic(id, signal, false);
+  }, [loadTopic]);
+
   const restoreNotificationStream = useCallback(async (detail: TopicDetail) => {
     const { topic } = detail;
     if (!infiniteFlow || topic.archived
@@ -572,17 +626,17 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
     if (id !== topic.topic_id || !active.current || revoked.current) return false;
     const profileId = topic.profile_id;
     // Keep a notification's target visible even if it predates the recent window.
-    updateHistory(id, recentHistory({ ...detail, history_cursor: null }));
+    updateHistory(id, recentHistory(detail));
     setStreamTopics((current) => current[profileId]?.id === id ? current : { ...current, [profileId]: { id, profileId } });
     return true;
   }, [cache, infiniteFlow, updateHistory]);
 
-  const prepareTopic = useCallback(async (id: string, profileId: string, signal?: AbortSignal, recent = visibleStream.current?.id === id) => {
+  const prepareTopic = useCallback(async (id: string, profileId: string, signal?: AbortSignal, recent = true) => {
     let topic = await createTopic(id, profileId, signal);
     for (let tries = 0; topic.status === "creating" && tries < 20; tries += 1) {
       await new Promise((resolve) => setTimeout(resolve, 500));
       signal?.throwIfAborted();
-      topic = (await call<TopicDetail>(`/topics/${id}`, { signal })).topic;
+      topic = (await call<TopicDetail>(`/topics/${id}?recent=1`, { signal })).topic;
     }
     await loadTopic(id, undefined, recent);
     if (topic.status !== "ready") throw new Error(topic.error ?? "Hermes 会话尚未就绪，请稍后重试。");
@@ -609,19 +663,15 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
 
   useEffect(() => {
     visibleTopic.current = topicId;
+    setCompletion((current) => current?.topic_id === topicId || !foreground ? undefined : current);
     remoteTopic.current = remoteId;
     setError(undefined);
     if (!cache || !topicId || sessionEnded) return;
     let cancelled = false;
     void (async () => {
       try {
-        const saved = streamTopic ? await savedStreamDetail(cache, topicId)
-          : await cache.get<TopicDetail>(topicKey(topicId)) ?? await cache.get<TopicDetail>(recentKey(topicId));
-        if (!cancelled && saved) {
-          if (streamTopic) {
-            if (!histories.current[topicId]) updateHistory(topicId, recentHistory(saved));
-          } else setFullDetails((current) => current[topicId] ? current : { ...current, [topicId]: saved });
-        }
+        const saved = await savedStreamDetail(cache, topicId);
+        if (!cancelled && saved && !histories.current[topicId]) updateHistory(topicId, recentHistory(saved));
       } catch (failure) {
         if (!cancelled) setError(failure instanceof Error ? failure.message : "无法读取本地历史记录。");
       }
@@ -639,55 +689,23 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
     if (outboxLoad.current) return outboxLoad.current;
     const task = (async () => {
       try {
-        const entries = await cache.list<Pending>("pending:");
-        entries.sort((a, b) => a.created_at - b.created_at);
-        const waiting = new Set<string>();
-        for (const item of entries) {
-          if (!active.current || revoked.current) return;
-          if (item.error || waiting.has(item.topic_id)) continue;
-          try {
-            if (item.profile_id) {
-              const saved = await savedStreamDetail(cache, item.topic_id);
-              const topic = saved?.topic ?? await createTopic(item.topic_id, item.profile_id);
-              if (topic.status === "error") {
-                throw new ApiError(409, "TOPIC_CREATE_FAILED", topic.error ?? "Hermes 无法创建此会话。", false);
-              }
+        await deliverPending({
+          cache, call, active: () => active.current && !revoked.current,
+          ensureTopic: async (id, profile) => (await savedStreamDetail(cache, id))?.topic ?? createTopic(id, profile),
+          load: async (id) => {
+            await detailLoads.current.get(id)?.task;
+            return loadTopic(id);
+          },
+          loadLegacy: (id) => loadTopic(id, undefined, false),
+          supportsReceipts: () => !!currentDirectory.current.directory_v2,
+          retry(failure) {
+            syncNeedsRetry.current = true;
+            if (!(failure instanceof ApiError)) {
+              setNetwork("offline");
+              setError(failure instanceof Error ? failure.message : "无法发送消息。");
             }
-            await call<Message>(`/topics/${item.topic_id}/submissions`, {
-              method: "POST", body: { submission_id: item.submission_id, text: item.text,
-                ...(item.attachments?.length && { attachments: item.attachments }) },
-              timeoutMs: item.attachments?.length ? 60_000 : undefined,
-            });
-          } catch (failure) {
-            if (revoked.current) return;
-            if (failure instanceof ApiError && failure.code === "TOPIC_NOT_READY") {
-              waiting.add(item.topic_id);
-              const next = await loadTopic(item.topic_id);
-              if (next?.topic.status !== "error") continue;
-              await cache.set(pendingKey(item.submission_id), { ...item, error: next.topic.error ?? "Hermes 无法创建此会话。" });
-              continue;
-            }
-            if (!isPermanentApiFailure(failure)) {
-              syncNeedsRetry.current = true;
-              if (!(failure instanceof ApiError)) {
-                setNetwork("offline");
-                setError(failure instanceof Error ? failure.message : "无法发送消息。");
-              }
-              break;
-            }
-            await cache.set(pendingKey(item.submission_id), { ...item, error: failure.message });
-            continue;
-          }
-          // 服务端接收的消息写入本地缓存后，再移除待发送气泡。
-          await detailLoads.current.get(item.topic_id)?.task;
-          let next = await loadTopic(item.topic_id);
-          const confirmed = (detail?: TopicDetail) => detail?.messages.some((message) => message.submission_id === item.submission_id);
-          // A retried submission may already be older than the recent window.
-          if (next?.history_cursor && !confirmed(next)) next = await loadTopic(item.topic_id, undefined, false);
-          if (!active.current || revoked.current) return;
-          if (!confirmed(next)) break;
-          await cache.remove(pendingKey(item.submission_id));
-        }
+          },
+        });
       } catch (failure) {
         if (active.current && !revoked.current) {
           setError(failure instanceof Error ? failure.message : "无法更新待发送的消息。");
@@ -735,107 +753,30 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
 
   useEffect(() => {
     if (!cache || !foreground || sessionEnded) return;
-    let closed = false;
-    let socket: WebSocket | undefined;
-    let reconnect: ReturnType<typeof setTimeout> | undefined;
-    let notice: ReturnType<typeof setTimeout> | undefined;
-    let retry = 1000;
-    let updateDirectory = false;
-    const affected = new Set<string>();
-    const abort = new AbortController();
-
-    function schedule(topic?: string) {
-      if (topic) affected.add(topic);
-      else updateDirectory = true;
-      if (notice) return;
-      notice = setTimeout(() => {
-        notice = undefined;
-        const id = remoteTopic.current;
-        if (updateDirectory || !id || [...affected].some((topic) => topic !== id)) {
-          const existing = directoryLoad.current;
-          if (existing) void existing.then(() => { if (!closed) schedule(); });
-          else void loadDirectory();
-        }
-        if (id && (updateDirectory || affected.has(id))) {
-          const existing = detailLoads.current.get(id)?.task;
-          if (existing) void existing.then(() => { if (!closed) schedule(id); });
-          else void loadTopic(id);
-        }
-        updateDirectory = false;
-        affected.clear();
-        void flush();
-      }, 200);
-    }
-
-    function backoff() {
-      if (closed || revoked.current || reconnect) return;
-      setLive(false);
-      reconnect = setTimeout(() => {
-        reconnect = undefined;
-        void connect();
-      }, retry);
-      retry = Math.min(retry * 2, 15_000);
-    }
-
-    async function connect() {
-      try {
-        const { ticket } = await call<{ ticket: string }>("/ws-tickets", { method: "POST", signal: abort.signal });
-        if (closed) return;
-        const url = new URL("/mobile/v1/events", session.origin);
-        url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-        url.searchParams.set("ticket", ticket);
-        socket = new WebSocket(url.toString());
-        socket.onopen = () => {
-          if (closed) return;
-          retry = 1000;
-          setLive(true);
-          void syncWorkspace();
-        };
-        socket.onmessage = (event) => {
-          if (closed || typeof event.data !== "string") return;
-          try {
-            const value = JSON.parse(event.data) as MobileNotice | null;
-            if (value?.type === "changed") schedule(typeof value.topic_id === "string" ? value.topic_id : undefined);
-          } catch {
-            syncNeedsRetry.current = true;
-          }
-        };
-        socket.onerror = () => socket?.close();
-        socket.onclose = backoff;
-      } catch (failure) {
-        if (active.current && !revoked.current && !closed && !(failure instanceof ApiError)) {
-          syncNeedsRetry.current = true;
-          setNetwork("offline");
-        }
-        backoff();
-      }
-    }
-
-    void syncWorkspace();
-    void connect();
-    const poll = setInterval(() => {
-      if (socket?.readyState !== WebSocket.OPEN || syncNeedsRetry.current) void syncWorkspace();
-      else if (outboxNeedsRetry.current) void flush();
-    }, 15_000);
-    return () => {
-      closed = true;
-      setLive(false);
-      abort.abort();
-      clearInterval(poll);
-      clearTimeout(reconnect);
-      clearTimeout(notice);
-      socket?.close();
-    };
+    return startLiveSync({ origin: session.origin, call, remoteTopic, revoked, syncNeedsRetry, outboxNeedsRetry,
+      directoryLoad, detailLoads, loadDirectory, loadTopic, flush, syncWorkspace, setLive, offline: () => setNetwork("offline") });
   }, [cache, call, flush, foreground, loadDirectory, loadTopic, session.origin, sessionEnded, syncWorkspace]);
 
   async function enqueue(item: Pending) {
     if (!cache || revoked.current || signingOut.current) throw new Error("无法访问本地历史记录。");
     messageWrites.current += 1;
     try {
-      await cache.set(pendingKey(item.submission_id), item);
+      if (!draftStore.current) throw new Error("无法读取草稿。");
+      await draftStore.current.enqueue(item);
       setPending((current) => [...current.filter((row) => row.submission_id !== item.submission_id), item]);
       if (outboxLoad.current) outboxNeedsRetry.current = true;
       void (outboxLoad.current ?? Promise.resolve()).then(flush);
+    } finally {
+      messageWrites.current -= 1;
+    }
+  }
+
+  async function editPending(item: Pending) {
+    if (!draftStore.current || revoked.current || signingOut.current) throw new Error("无法修改待发消息。");
+    messageWrites.current += 1;
+    try {
+      await draftStore.current.editPending(item);
+      setPending((current) => current.filter((row) => row.submission_id !== item.submission_id));
     } finally {
       messageWrites.current -= 1;
     }
@@ -865,6 +806,8 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
         }
         await endSession();
       }
+      await pinWrites.current;
+      await draftStore.current?.flush();
       await cache.clear();
       await onSignOut();
     } finally {
@@ -911,6 +854,18 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
   } } : undefined;
   return {
     ...directory,
+    inboxIndex, readInboxItem, lastSync, pinned, togglePin,
+    completion: completion?.topic_id === topicId || sessionEnded || !foreground ? undefined : completion, dismissCompletion,
+    cache,
+    draftItems: draftState.items,
+    draftAttachments: draftState.files,
+    changeDraft: (id: string, change: { text?: string; files?: AttachmentUpload[] }, profileId?: string) => {
+      if (!signingOut.current && !revoked.current) draftStore.current?.change(id, change, profileId);
+    },
+    missingDraftFiles: missingFiles === topicId,
+    restoreDraftFiles,
+    draftLoading: !!draft?.fileKey && !!topicId && !draftState.files[topicId],
+    editPending,
     unreadInboxIds,
     markInboxRead,
     infiniteFlow,
@@ -925,7 +880,7 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
     streamTopic,
     streamTopics,
     restoreNotificationStream,
-    readNotificationTopic: loadTopic,
+    readNotificationTopic,
     topicDetails,
     historyByTopic,
     loadOlderHistory,
@@ -937,7 +892,7 @@ export function useWorkspace(session: Session, routedTopicId: string | null, loc
     network,
     live,
     error,
-    storageError: storageError ?? streamStorageError,
+    storageError: storageError ?? streamStorageError ?? draftError,
     refreshing,
     ready: Boolean(cache),
     refresh,

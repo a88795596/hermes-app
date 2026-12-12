@@ -63,3 +63,8 @@ export async function pairDevice(origin: string, token: string): Promise<Session
   }
   return { origin, token: result.token };
 }
+
+export type WorkspaceRequest = <T>(path: string, options?: Omit<NonNullable<Parameters<typeof request>[2]>, "token">) => Promise<T>;
+
+export const isPermanentApiFailure = (error: unknown): error is ApiError =>
+  error instanceof ApiError && !error.retryable && error.status !== 429;

@@ -2,6 +2,7 @@ import cors from "@fastify/cors";
 import websocket from "@fastify/websocket";
 import Fastify, { LogController } from "fastify";
 
+import { sqlState } from "./diagnostics.js";
 import { migratePush, startPushWorker } from "./push.js";
 import { registerHealthRoute } from "./routes/health.js";
 import { registerPersonalRoutes } from "./routes/personal.js";
@@ -28,7 +29,7 @@ export function buildApp(options?: AppOptions) {
     }
     const store = openStore(options.databaseUrl);
     let stopPush: (() => void | Promise<void>) | undefined;
-    store.onError(() => app.log.error("数据库连接已断开"));
+    store.onError((error) => app.log.error({ sqlstate: sqlState(error) }, "数据库连接已断开"));
     app.addHook("onReady", async () => {
       await store.migrate();
       await migratePush(store);

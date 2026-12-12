@@ -9,7 +9,9 @@ import { Conversation, ConversationTranscript } from "./chat/conversation";
 import { AssistantStreamBorder } from "./chat/assistant-stream-border";
 import { ComposerSheet, PickerRow } from "./chat/composer-menu";
 import { TopicList, type TopicListHandle, type TopicListRow } from "./chat/topic-list";
-import { InboxDetail, InboxIcon, InboxList, MarkInboxReadAction } from "./inbox/inbox";
+import { ArchivePage, InboxPage, SearchPage } from "./directory-pages";
+import { CacheSettings, HealthDetails } from "./connection-details";
+import { InboxDetail, InboxIcon, MarkInboxReadAction } from "./inbox/inbox";
 import { ManagementMenu, ManagementProfileSelector, ManagementScreen, type ManagementPage } from "./manage";
 import { AgentVersionSection } from "./manage/agent-version";
 import { Group, Row, Toggle } from "./manage/shared";
@@ -18,7 +20,7 @@ import { ProfileAvatar } from "./profiles/avatar";
 import { ProfileSettings } from "./profiles/settings";
 import { ProfilePager } from "./profiles/pager";
 import { adjacentProfile, selectProfile } from "./profiles/selection";
-import type { Pending } from "./sync/use-workspace";
+import { firstPendingByTopic, topicRows } from "./chat/topic-rows";
 import { motion, useReduceMotion } from "./ui/motion";
 import { PageHeader } from "./ui/page-header";
 import { useAlert } from "./ui/alerts";
@@ -33,7 +35,7 @@ const sections = {
   inbox: { title: "收件箱", icon: "inbox", activeIcon: "inboxActive" },
   settings: { title: "设置", icon: "settings", activeIcon: "settingsActive" },
 } as const;
-type Page = Section | "profiles" | "manage" | "connection" | "archive" | "version" | ManagementPage;
+type Page = Section | "search" | "storage" | "profiles" | "manage" | "connection" | "archive" | "version" | ManagementPage;
 type WorkspaceParams = {
   page?: Page | "conversation" | "inbox-item";
   topicId?: string;
@@ -100,7 +102,7 @@ function Workspace({ params }: { params: WorkspaceParams }) {
   const updateDisabled = Platform.OS === "web" || !!updateStatus;
   const { session, onSignOut, workspace, openingNotification, section: rootSection, setSection,
     profileId, setProfileId, inboxProfileId, setInboxProfileId, inboxItem: selectedInboxItem, setInboxItem,
-    drafts, setDrafts, draftAttachments, setDraftAttachments,
+    drafts, draftAttachments,
     signingOut, setSigningOut, push, setPush, error, setError, archiveInFlight: archiveInFlightRef, archiving, setArchiving } = useWorkspaceContext();
   const page = params.page && params.page !== "conversation" && params.page !== "inbox-item" ? params.page : rootSection;
   const infiniteHome = workspace.infiniteFlow && !params.page && page === "topics";
@@ -121,38 +123,17 @@ function Workspace({ params }: { params: WorkspaceParams }) {
   const topicId = chat?.id ?? null;
   const topic = workspace.detail?.topic.topic_id === topicId
     ? workspace.detail.topic : workspace.topics.find((item) => item.topic_id === topicId);
-  const pendingTopics = new Map<string, Pending>();
-  for (const item of workspace.pending) {
-    if (item.profile_id && (pendingTopics.get(item.topic_id)?.created_at ?? Infinity) > item.created_at) {
-      pendingTopics.set(item.topic_id, item);
-    }
-  }
+  const pendingTopics = firstPendingByTopic(workspace.pending);
   const archived = page === "archive" || params.archived === "1";
-  const topicListPage = (page === "topics" && !infiniteHome) || archived;
+  const topicListPage = !infiniteHome && !chat && !inboxItem && (page === "topics" || (archived && !workspace.directory_v2));
   const section = page === "topics" || page === "inbox" ? page : "settings";
   const settingsPage = page === "topics" || page === "inbox" || page === "settings" ? undefined : page;
   const managementPage = settingsPage === "manage" || settingsPage === "profiles" || settingsPage === "connection"
-    || settingsPage === "archive" || settingsPage === "version" ? undefined : settingsPage;
-  const pageTitle = settingsPage === "profiles" ? "配置档案" : archived ? "已归档会话"
+    || settingsPage === "archive" || settingsPage === "version" || settingsPage === "search" || settingsPage === "storage" ? undefined : settingsPage;
+  const pageTitle = page === "search" ? "搜索" : page === "storage" ? "本地缓存" : settingsPage === "profiles" ? "配置档案" : archived ? "已归档会话"
     : settingsPage === "connection" ? "连接" : settingsPage === "models" ? "模型设置" : settingsPage === "version" ? "版本信息"
       : settingsPage ? "管理" : sections[section].title;
-  const rows: TopicListRow[] = topicListPage ? workspace.topics
-    .filter((item) => Boolean(item.archived) === archived && (archived || !profile || item.profile_id === profile.profile_id))
-    .map((item) => ({
-      id: item.topic_id, newProfileId: pendingTopics.get(item.topic_id)?.profile_id, title: item.title,
-      status: item.status === "creating" ? "创建中…" : item.status === "error" ? "创建失败" : "",
-      created_at: item.created_at, updated_at: item.updated_at,
-      profileLabel: archived && workspace.profiles.length > 1
-        ? profileLabel(workspace.profiles.find((profile) => profile.profile_id === item.profile_id) ?? "") : undefined,
-    })) : [];
-  if (page === "topics") {
-    const remoteIds = new Set(workspace.topics.map((topic) => topic.topic_id));
-    for (const item of pendingTopics.values()) {
-      if (item.profile_id !== profile?.profile_id || remoteIds.has(item.topic_id)) continue;
-      rows.push({ id: item.topic_id, newProfileId: item.profile_id, title: topicTitlePreview(item.text || item.attachments?.[0]?.name || ""),
-        status: item.error ? "发送失败" : "等待发送", created_at: item.created_at, updated_at: item.created_at });
-    }
-  }
+  const rows = topicListPage ? topicRows(workspace, pendingTopics, profile, archived) : [];
   const pendingFirst = chat && pendingTopics.get(chat.id);
   const chatTitle = pendingFirst && (!topic || (topic.title === DEFAULT_TOPIC_TITLE
     && !workspace.detail?.messages.some((message) => message.role === "user")))
@@ -177,10 +158,10 @@ function Workspace({ params }: { params: WorkspaceParams }) {
   }, [router, setError, setSection]);
 
   const openChatTopic = useCallback((topicId: string, prefill?: string) => {
-    if (prefill) setDrafts((current) => current[topicId]?.trim() ? current : { ...current, [topicId]: prefill });
+    if (prefill && !drafts[topicId]?.trim()) workspace.changeDraft(topicId, { text: prefill });
     Keyboard.dismiss();
     router.push({ pathname: "/[page]", params: { page: "conversation", topicId } });
-  }, [router, setDrafts]);
+  }, [drafts, router, workspace]);
   const exitChat = useCallback(() => {
     Keyboard.dismiss();
     router.replace({ pathname: "/[page]", params: { page: "topics" } });
@@ -276,6 +257,15 @@ function Workspace({ params }: { params: WorkspaceParams }) {
     }
   }
 
+  function confirmDisconnect(discardIds?: readonly string[]) {
+    const count = Object.keys(workspace.draftItems).length;
+    if (!count) return void disconnect(discardIds);
+    alert.alert("清除草稿并断开连接？", `本机的 ${count} 份未发送草稿和草稿附件将被清除。`, [
+      { text: "取消", style: "cancel" },
+      { text: "清除并断开", style: "destructive", onPress: () => void disconnect(discardIds) },
+    ]);
+  }
+
   async function disconnect(discardIds?: readonly string[]) {
     if (signingOut) return;
     setSigningOut(true);
@@ -333,6 +323,8 @@ function Workspace({ params }: { params: WorkspaceParams }) {
     <Row divided title="模型设置" icon="model" onPress={() => chat ? setChatSettingsPage("models") : showPage("models")} />
     <Row divided title="管理" icon="manage" onPress={() => showPage("manage")} />
     <Row divided title="连接" value={connection} icon="link" onPress={() => showPage("connection")} />
+    <Row divided title="搜索会话" icon="search" onPress={() => showPage("search")} />
+    <Row divided title="本地缓存" icon="layers" onPress={() => showPage("storage")} />
     <Row divided title="已归档会话" icon="archive" onPress={() => showPage("archive")} />
     <Row divided title="版本信息" icon="info" onPress={() => showPage("version")} />
   </Group>;
@@ -385,13 +377,16 @@ function Workspace({ params }: { params: WorkspaceParams }) {
             ))}
           </>
         )}
+        {Object.values(workspace.draftItems).map((item) => (
+          <Card key={item.topic_id}><Text selectable style={styles.text}>草稿 · {item.text || "附件"}</Text></Card>
+        ))}
         {error && <Notice>{error}</Notice>}
         {workspace.storageError && <Notice>{workspace.storageError}</Notice>}
         <Action
           title={workspace.pending.length ? "丢弃待发送内容并重新配对" : "重新配对"}
           disabled={signingOut}
           feedback={workspace.pending.length ? "warning" : "medium"}
-          onPress={() => void disconnect(workspace.pending.map((item) => item.submission_id))}
+          onPress={() => confirmDisconnect(workspace.pending.map((item) => item.submission_id))}
         />
       </ScrollView>
     );
@@ -425,6 +420,20 @@ function Workspace({ params }: { params: WorkspaceParams }) {
       }} style={({ pressed }) => [layout.backLink, pressed && styles.faded]}>
       <InboxIcon count={unreadInboxIds.size} color={colors.accent} />
     </Pressable>
+  </View>;
+
+  if (chat && workspace.draftLoading) return <View style={styles.pairContent}>
+    {workspace.missingDraftFiles ? <>
+      <Notice>无法恢复草稿附件。</Notice>
+      <Text selectable style={styles.text}>{drafts[chat.id]}</Text>
+      <Action title="重试" onPress={() => void workspace.restoreDraftFiles(chat.id)} />
+      <Action title="移除附件" onPress={() => alert.alert("移除草稿附件？", "保留文字，移除无法读取的附件。", [
+        { text: "取消", style: "cancel" },
+        { text: "移除", style: "destructive", onPress: () => workspace.changeDraft(chat.id, { files: [] }) },
+      ])} />
+      <Action title="返回" onPress={goBack} />
+    </>
+      : <ActivityIndicator color={colors.accent} accessibilityLabel="正在恢复附件" />}
   </View>;
 
   if (chat) {
@@ -493,9 +502,9 @@ function Workspace({ params }: { params: WorkspaceParams }) {
           workspace={workspace}
           session={session}
           draft={drafts[id] ?? ""}
-          onDraftChange={(value) => setDrafts((current) => ({ ...current, [id]: value }))}
+          onDraftChange={(text) => workspace.changeDraft(id, { text }, newProfileId)}
           attachments={draftAttachments[id] ?? []}
-          onAttachmentsChange={(value) => setDraftAttachments((current) => ({ ...current, [id]: value }))}
+          onAttachmentsChange={(files) => workspace.changeDraft(id, { files }, newProfileId)}
         />
         {infiniteHome && profilePicker}
         {workspace.detail?.topic.topic_id === id && workspace.network !== "offline" && workspace.connector_online !== false
@@ -537,7 +546,7 @@ function Workspace({ params }: { params: WorkspaceParams }) {
           : settingsPage ? <BackLink title={sections[rootSection].title} onPress={goBack} />
           : params.page === "inbox" ? <BackLink title="聊天" onPress={() => router.canDismiss() ? goBack() : router.replace("/")} />
           : workspace.infiniteFlow && page === "inbox" ? <BackLink title="聊天" onPress={() => showPage("topics")} /> : undefined}
-        trailing={page === "inbox" ? <MarkInboxReadAction items={workspace.inbox} profileId={inboxProfileId} unreadIds={unreadInboxIds} onMarkRead={markRead} />
+        trailing={page === "inbox" ? <MarkInboxReadAction items={workspace.inboxIndex} profileId={inboxProfileId} unreadIds={unreadInboxIds} onMarkRead={markRead} />
           : workspace.infiniteFlow && page === "settings" ? <CloseButton accessibilityLabel="返回聊天" onPress={() => showPage("topics")} /> : undefined} />}
       <ScrollView
         onScrollBeginDrag={() => topicListRef.current?.close()}
@@ -555,8 +564,22 @@ function Workspace({ params }: { params: WorkspaceParams }) {
         {workspace.storageError && <Notice>{workspace.storageError}</Notice>}
         {infiniteHome && (!workspace.ready || profile ? <ActivityIndicator accessibilityLabel="正在恢复持续会话" color={colors.accent} />
           : <EmptyState icon="chat" title="暂无可用配置档案" />)}
+        {page === "topics" && topicListPage && <Pressable accessibilityRole="button" accessibilityLabel="搜索会话和消息"
+          style={({ pressed }) => [styles.row, { backgroundColor: colors.field, paddingHorizontal: 14, minHeight: 44, borderRadius: 12 }, pressed && styles.faded]}
+          onPress={() => { haptic("light"); showPage("search"); }}>
+          <Icon name="search" size={18} color={colors.muted} /><Text style={styles.muted}>搜索会话和消息</Text>
+        </Pressable>}
+        {page === "search" && <SearchPage workspace={workspace}
+          open={(id, messageId, isArchived) => router.push({ pathname: "/[page]", params: {
+            page: "conversation", topicId: id, messageId, archived: isArchived ? "1" : undefined,
+          } })} />}
+        {page === "storage" && <CacheSettings workspace={workspace} />}
+        {page === "archive" && workspace.directory_v2 && <ArchivePage workspace={workspace} busy={archiving} list={topicListRef}
+          open={({ id }) => router.push({ pathname: "/[page]", params: { page: "conversation", topicId: id, archived: "1" } })}
+          restore={(row) => void changeArchive(row)} />}
         {topicListPage && (rows.length > 0 ? (
           <TopicList ref={topicListRef} key={archived ? "archive" : profile?.profile_id} rows={rows} archived={archived} busy={archiving}
+            onPin={(id) => void workspace.togglePin(id).catch(() => alert.alert("无法保存置顶", "请稍后重试。"))}
             onOpen={({ id, newProfileId }) => router.push({ pathname: "/[page]", params: {
               page: "conversation", topicId: id, newProfileId, archived: archived ? "1" : undefined,
             } })} onArchive={(row) => void changeArchive(row)} />
@@ -564,8 +587,8 @@ function Workspace({ params }: { params: WorkspaceParams }) {
           <EmptyState icon={archived ? "archive" : "topics"} title={archived ? "暂无已归档会话" : "暂无话题"}
             description={archived ? undefined : "点击新建按钮开始对话。"} />
         ) : null)}
-        {page === "inbox" && <InboxList items={workspace.inbox} profiles={workspace.profiles} profileId={inboxProfileId}
-          ready={workspace.ready} unreadIds={unreadInboxIds} onProfile={setInboxProfileId} onOpen={(item) => {
+        {page === "inbox" && <InboxPage workspace={workspace} profile={inboxProfileId}
+          onProfile={setInboxProfileId} open={(item) => {
             setInboxItem(item);
             router.push({ pathname: "/[page]", params: { page: "inbox-item" } });
           }} />}
@@ -630,12 +653,13 @@ function Workspace({ params }: { params: WorkspaceParams }) {
                   disabled={push !== "idle" || workspace.network !== "online"} onPress={() => void enablePush()} />
               )}
             </View>
+            <HealthDetails workspace={workspace} />
             {workspace.pending.length > 0 && (
               <Text style={styles.muted}>请先在对应的话题中处理待发送的消息，再退出登录。</Text>
             )}
             <Pressable accessibilityRole="button" accessibilityState={{ disabled: disconnectDisabled }}
               disabled={disconnectDisabled}
-              onPress={() => { haptic("warning"); void disconnect(); }}
+              onPress={() => { haptic("warning"); confirmDisconnect(); }}
               style={({ pressed }) => [layout.disconnect, { borderColor: colors.edge }, (pressed || disconnectDisabled) && styles.faded]}>
               <Icon name="logout" size={21} color={colors.error} />
               <Text style={[styles.label, { color: colors.error }]}>{signingOut ? "正在退出…" : "退出此设备"}</Text>

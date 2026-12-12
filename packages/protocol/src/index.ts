@@ -32,6 +32,31 @@ export interface Topic {
   error?: string;
   reasoning_effort?: ReasoningEffort;
   reasoning_status?: "pending" | "unknown";
+  activity?: "waiting" | "running" | "queued" | "failed" | "completed";
+  last_submission_id?: string;
+}
+
+// The index is small enough to compute unread counts locally across pages.
+export interface WorkspaceDirectory {
+  profiles: Profile[];
+  topics: Topic[];
+  archived_ids: string[];
+  inbox_index: Pick<InboxItem, "inbox_id" | "profile_id">[];
+}
+
+export interface MessageSearchPage {
+  archived_titles?: Pick<Topic, "topic_id" | "title" | "archived">[];
+  matches: { topic_id: string; message_id: string; title: string; snippet: string; archived: boolean }[];
+  next_cursor: string | null;
+}
+
+export interface ServiceHealth {
+  database: "ok" | "unavailable";
+  connector_online: boolean;
+  heartbeat_age_ms: number | null;
+  pending_commands: number | null;
+  oldest_command_age_ms: number | null;
+  pending_pushes: number | null;
 }
 
 export const DEFAULT_TOPIC_TITLE = "新会话";

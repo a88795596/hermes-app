@@ -17,15 +17,17 @@ MAX_ATTACHMENTS = 10
 
 
 @contextmanager
-def _connect(path: Path):
+def _database(path: Path, *, create=False, read_only=False):
     if not path.is_absolute():
         raise ValueError("投递队列必须使用绝对路径")
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if create:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory = path.parent.lstat()
     if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid() or directory.st_mode & 0o077:
         raise PermissionError("投递队列目录必须由当前用户拥有，且仅该用户可访问")
 
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    flags = os.O_RDONLY if read_only else os.O_RDWR
+    fd = os.open(path, flags | (os.O_CREAT if create else 0) | os.O_NOFOLLOW, 0o600)
     try:
         file = os.fstat(fd)
         if not stat.S_ISREG(file.st_mode) or file.st_uid != os.getuid() or file.st_mode & 0o077:
@@ -33,9 +35,16 @@ def _connect(path: Path):
     finally:
         os.close(fd)
 
-    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db, db:
+    mode = "ro" if read_only else "rw"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True)) as db, db:
         db.execute("PRAGMA synchronous = FULL")
         db.execute("PRAGMA foreign_keys = ON")
+        yield db
+
+
+@contextmanager
+def _connect(path: Path):
+    with _database(path, create=True) as db:
         db.execute("""CREATE TABLE IF NOT EXISTS deliveries (
             delivery_id TEXT PRIMARY KEY,
             profile_ref TEXT NOT NULL,
@@ -67,7 +76,8 @@ def _connect(path: Path):
             next_attempt_at REAL NOT NULL DEFAULT 0,
             attempt_token TEXT,
             http_status INTEGER,
-            error_code TEXT
+            error_code TEXT,
+            terminal_at REAL
         )""")
         db.execute("""CREATE TABLE IF NOT EXISTS profile_pauses (
             profile_ref TEXT PRIMARY KEY,
@@ -87,6 +97,10 @@ def _connect(path: Path):
         now = time.time()
         db.execute("""INSERT OR IGNORE INTO delivery_state (delivery_id, created_at, next_attempt_at)
             SELECT delivery_id, ?, ? FROM deliveries""", (now, now))
+        if "terminal_at" not in {row[1] for row in db.execute("PRAGMA table_info(delivery_state)")}:
+            db.execute("ALTER TABLE delivery_state ADD COLUMN terminal_at REAL")
+            # 旧记录没有准确的终止时间，从升级起重新计算宽限期。
+            db.execute("UPDATE delivery_state SET terminal_at = ? WHERE state IN ('failed', 'cancelled')", (now,))
         yield db
 
 
@@ -272,9 +286,10 @@ def finish_attempt(path: Path, profile_ref: str, delivery_id: str, state: str,
                 ON CONFLICT (profile_ref) DO UPDATE SET paused_until = MAX(paused_until, excluded.paused_until)""",
                 (profile_ref, next_attempt))
         db.execute("""UPDATE delivery_state SET state = ?, retry_count = ?, next_attempt_at = ?,
-            http_status = ?, error_code = ?, attempt_token = NULL
+            http_status = ?, error_code = ?, attempt_token = NULL, terminal_at = ?
             WHERE delivery_id = ? AND state = 'delivering' AND attempt_token = ?""",
-            (state, retries, next_attempt, http_status, error_code, delivery_id, attempt_token))
+            (state, retries, next_attempt, http_status, error_code, now if state == "failed" else None,
+             delivery_id, attempt_token))
         return state
 
 
@@ -307,7 +322,7 @@ def retry(path: Path, profile_ref: str, delivery_id: str) -> bool:
     now = time.time()
     with _connect(path) as db:
         changed = db.execute("""UPDATE delivery_state SET state = 'queued', attempts = 0,
-                retry_count = 0, next_attempt_at = ?, attempt_token = NULL
+                retry_count = 0, next_attempt_at = ?, attempt_token = NULL, terminal_at = NULL
             WHERE delivery_id = ? AND state != 'cancelled'
                 AND (state != 'delivering' OR next_attempt_at <= ?)
                 AND EXISTS (SELECT 1 FROM deliveries WHERE delivery_id = ? AND profile_ref = ?)""",
@@ -321,11 +336,13 @@ def cancel(path: Path, profile_ref: str, delivery_id: str) -> bool:
     if not path.exists():
         return False
     with _connect(path) as db:
-        return bool(db.execute("""UPDATE delivery_state SET state = 'cancelled', next_attempt_at = 0, attempt_token = NULL
+        now = time.time()
+        return bool(db.execute("""UPDATE delivery_state SET state = 'cancelled', next_attempt_at = 0,
+                attempt_token = NULL, terminal_at = ?
             WHERE delivery_id = ? AND state != 'cancelled'
                 AND (state != 'delivering' OR next_attempt_at <= ?)
                 AND EXISTS (SELECT 1 FROM deliveries WHERE delivery_id = ? AND profile_ref = ?)""",
-            (delivery_id, time.time(), delivery_id, profile_ref)).rowcount)
+            (now, delivery_id, now, delivery_id, profile_ref)).rowcount)
 
 
 def attachments(path: Path, delivery_id: str):

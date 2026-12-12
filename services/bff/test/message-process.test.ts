@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import type { Message } from "@hermes-mobile/protocol";
-import type { PoolClient } from "pg";
+import pg, { type PoolClient } from "pg";
 import { connectorFrame } from "../src/connector-frame.js";
 import { applyEvent } from "../src/ingress.js";
+import { migratePush } from "../src/push.js";
+import { openStore } from "../src/store.js";
 
 test("最终回复兼容旧消息帧并保留已收到的回复过程", async () => {
   const topicId = randomUUID();
@@ -109,4 +111,51 @@ test("提交进入终态失败时，同步结束关联的流式助手消息并�
   assert.equal(finalizedAssistantQuery, 1);
   assert.equal(assistantMessage.status, "final");
   assert.deepEqual(assistantMessage.reply_status, { warning: "上下文偏长" });
+});
+
+const databaseUrl = process.env.TEST_DATABASE_URL;
+
+test("PostgreSQL 提交结束时清除流式回复进度、保留警告并移除空状态", {
+  skip: !databaseUrl, timeout: 10_000,
+}, async () => {
+  const schema = `message_process_${randomUUID().replaceAll("-", "")}`;
+  const database = new pg.Pool({ connectionString: databaseUrl });
+  await database.query(`CREATE SCHEMA ${schema}`);
+  const url = new URL(databaseUrl!);
+  url.searchParams.set("options", `-c search_path=${schema}`);
+  const store = openStore(url.href);
+  try {
+    await store.migrate();
+    await migratePush(store);
+    const topicId = randomUUID();
+    const refs = new Set(["default"]);
+    const sessions = new Map([[topicId, "test-session"]]);
+    await store.query("INSERT INTO topics (id, profile_ref, title, status, session_id) VALUES ($1, 'default', '进度', 'ready', 'test-session')", [topicId]);
+    for (const status of ["final", "failed", "cancelled"] as const) {
+      const submissionId = randomUUID();
+      const userId = randomUUID();
+      await store.query("INSERT INTO messages (id, topic_id, data) VALUES ($1, $2, $3)",
+        [userId, topicId, { message_id: userId, role: "user", text: "你好", status: "streaming", submission_id: submissionId }]);
+      await store.query("INSERT INTO submissions (id, topic_id, message_id, data) VALUES ($1, $2, $3, $4)",
+        [submissionId, topicId, userId, { status: "streaming" }]);
+      const replyId = randomUUID();
+      const warning = status === "failed" ? "上下文偏长" : undefined;
+      await store.transaction((db) => applyEvent(db, {
+        type: "message", event_id: randomUUID(), topic_id: topicId, message_id: replyId,
+        submission_id: submissionId, text: "回复", status: "streaming",
+        reply_status: { progress: "正在回复", ...(warning && { warning }) },
+      }, refs, sessions));
+      await store.transaction((db) => applyEvent(db, {
+        type: "submission", event_id: randomUUID(), topic_id: topicId, submission_id: submissionId, status,
+      }, refs, sessions));
+      const { rows } = await store.query<{ data: Message }>("SELECT data FROM messages WHERE id = $1", [replyId]);
+      assert.equal(rows[0].data.status, "final");
+      assert.deepEqual(rows[0].data.reply_status, warning ? { warning } : undefined);
+      assert.equal((await store.query("SELECT data->>'status' AS status FROM messages WHERE id = $1", [userId])).rows[0].status, status);
+    }
+  } finally {
+    await store.close();
+    await database.query(`DROP SCHEMA ${schema} CASCADE`);
+    await database.end();
+  }
 });

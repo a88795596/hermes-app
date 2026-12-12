@@ -79,12 +79,12 @@ function InboxRow({ item, unread, profile, now, onOpen }: {
   );
 }
 
-function itemsForProfile(items: InboxItem[], profileId?: string) {
+function itemsForProfile<T extends { profile_id?: string }>(items: T[], profileId?: string) {
   return profileId ? items.filter((item) => item.profile_id === profileId) : items;
 }
 
 export function MarkInboxReadAction({ items, profileId, unreadIds, onMarkRead }: {
-  items: InboxItem[]; profileId?: string; unreadIds: ReadonlySet<string>; onMarkRead: (ids: string[]) => void;
+  items: Pick<InboxItem, "inbox_id" | "profile_id">[]; profileId?: string; unreadIds: ReadonlySet<string>; onMarkRead: (ids: string[]) => void;
 }) {
   const unread = itemsForProfile(items, profileId).filter((item) => unreadIds.has(item.inbox_id));
   return <Action compact title="全部已读" disabled={!unread.length}
@@ -92,7 +92,9 @@ export function MarkInboxReadAction({ items, profileId, unreadIds, onMarkRead }:
     onPress={() => onMarkRead(unread.map((item) => item.inbox_id))} />;
 }
 
-export function InboxList({ items, profiles, profileId, ready, unreadIds, onProfile, onOpen }: {
+export function InboxList({ items, profiles, profileId, ready, unreadIds, onProfile, onOpen, unreadOnly, onUnreadOnly }: {
+  unreadOnly?: boolean;
+  onUnreadOnly?: (value: boolean) => void;
   items: InboxItem[];
   profiles: Profile[];
   profileId?: string;
@@ -105,6 +107,8 @@ export function InboxList({ items, profiles, profileId, ready, unreadIds, onProf
   const filtered = itemsForProfile(items, profileId);
   return <>
     <ScrollView horizontal showsHorizontalScrollIndicator={false} style={layout.filterBar} contentContainerStyle={layout.filters}>
+      {onUnreadOnly && <Action title="仅未读" selected={unreadOnly} toggled={unreadOnly}
+        onPress={() => onUnreadOnly(!unreadOnly)} />}
       <Action title="全部" selected={!profileId} toggled={!profileId} feedback={profileId ? "selection" : false} onPress={() => onProfile(undefined)} />
       {profiles.map((profile) => (
         <Action key={profile.profile_id} title={profileLabel(profile)} selected={profileId === profile.profile_id} toggled={profileId === profile.profile_id}
@@ -119,7 +123,7 @@ export function InboxList({ items, profiles, profileId, ready, unreadIds, onProf
           profile={itemProfile(item, profiles)} now={now} onOpen={onOpen} />)}
       </View>
     ))}
-    {ready && !filtered.length && <EmptyState icon="inbox" title={profileId ? "此档案暂无消息" : "暂无消息"} />}
+    {ready && !filtered.length && <EmptyState icon="inbox" title={unreadOnly ? "暂无未读消息" : profileId ? "此档案暂无消息" : "暂无消息"} />}
   </>;
 }
 
